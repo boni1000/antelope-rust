@@ -9284,21 +9284,44 @@ fn ensure_legacy_follower_config(
         !storage_cfg.genesis_peer_requires_tls,
         "encrypted-only genesis P2P is unavailable; supply a read-only Spring block log"
     );
+    let mut savanna_only = Vec::new();
+    if !producer_cfg.producer_names.is_empty() {
+        savanna_only.push("[producer].names");
+    }
+    if producer_cfg.enable_producer_api {
+        savanna_only.push("[http].enable_producer_api");
+    }
+    if key_store.finalizer_key_count() > 0 {
+        savanna_only.push("finalizer keys ([producer].signature_providers)");
+    }
+    if producer_cfg.ha_mesh.is_some() {
+        savanna_only.push("[ha_mesh]");
+    }
+    if ha_threshold_signer.is_some() {
+        savanna_only.push("HA threshold signer");
+    }
     ensure!(
-        producer_cfg.producer_names.is_empty()
-            && !producer_cfg.enable_producer_api
-            && key_store.finalizer_key_count() == 0
-            && producer_cfg.ha_mesh.is_none()
-            && ha_threshold_signer.is_none(),
-        "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna"
+        savanna_only.is_empty(),
+        "legacy DPoS is follower-only: production, finalizer keys and HA require Savanna (disable: {})",
+        savanna_only.join(", ")
     );
+    let mut unsupported_services = Vec::new();
+    if config.deep_api.is_some() {
+        unsupported_services.push("[deep_api]");
+    }
+    if config.wormdb.is_some() {
+        unsupported_services.push("[wormdb]");
+    }
+    if config.state_commitment_hook {
+        unsupported_services.push("[node].state_commitment_hook");
+    }
+    if producer_cfg.light_webtransport.is_some() {
+        unsupported_services.push("[light_webtransport]");
+    }
     ensure!(
-        config.deep_api.is_none()
-            && config.wormdb.is_none()
-            && !config.state_commitment_hook
-            && !producer_cfg.enable_account_queries
-            && producer_cfg.light_webtransport.is_none(),
-        "legacy DPoS follower cannot start indexing or WebTransport light-proof services"
+        unsupported_services.is_empty(),
+        "legacy DPoS follower cannot start unsupported services (disable: {})",
+        unsupported_services.join(", ")
     );
     Ok(())
 }
@@ -11978,6 +12001,8 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         // The transaction pool and subjective billing ledger of the legacy DPoS loop, kept
         // across the Savanna switch.
         let mut legacy_pending_trxs = None;
+        let mut legacy_transition_write_sets: Vec<antelope_state::BlockWriteSet> = Vec::new();
+        let mut legacy_account_query_dropped_at: Option<u32> = None;
         let mut trx_retry_db = crate::trx_retry::TrxRetryDb::new(producer_cfg.trx_retry);
         if trx_retry_db.is_enabled() {
             telemetry.attach_trx_retry_metrics(trx_retry_db.metrics());
@@ -12105,6 +12130,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                         "no source for legacy genesis sync: configure --genesis-block-log, at least one block-capable --p2p-peer, or --p2p-listen"
                     );
                 }
+                let legacy_account_query_hook_cap = if config.state_commitment_hook {
+                    0
+                } else {
+                    crate::account_query_index::account_query_hook_buffer_cap(
+                        writer.reversible_max_in_memory_blocks(),
+                    )
+                };
+                writer.configure_account_query_index(
+                    account_query_index.clone(),
+                    legacy_account_query_hook_cap,
+                );
                 if ready_tx
                     .take()
                     .expect("first startup")
@@ -12130,11 +12166,17 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 legacy_rebuild_pass_budget_override = writer.rebuild_pass_budget_override();
             }
             trx_retry_db = writer.take_trx_retry();
-            let (controller, forks, ship, pending_trxs) = writer.handoff(config.engine)?;
-            prepared_ship = Some(ship);
-            legacy_pending_trxs = Some(pending_trxs);
-            legacy_history = Some((provider, forks, cutoff));
-            controller
+            let extract_transition_ws =
+                account_query_index.is_some() || config.state_commitment_hook;
+            let permission_only_ws = !config.state_commitment_hook;
+            let handoff =
+                writer.handoff(config.engine, extract_transition_ws, permission_only_ws)?;
+            prepared_ship = Some(handoff.prepared_ship);
+            legacy_pending_trxs = Some((handoff.mempool, handoff.subjective_billing));
+            legacy_history = Some((provider, handoff.forks, cutoff));
+            legacy_transition_write_sets = handoff.transition_write_sets;
+            legacy_account_query_dropped_at = handoff.account_query_hook_dropped_at;
+            handoff.controller
         } else {
             SavannaChainController::from_chain_state_with_feature_registry(
                 config.spec.clone(),
@@ -12197,6 +12239,15 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
         let writer_account_query_index = account_query_index.clone();
         if let Some(hook) = FanoutCommitmentHook::new(commitment_hook, account_query_index) {
             ctrl.set_commitment_hook(Some(Box::new(hook)));
+        }
+        if !legacy_transition_write_sets.is_empty() {
+            ctrl.seed_transition_write_sets(legacy_transition_write_sets)
+                .context(
+                    "failed seeding legacy-to-Savanna transition write sets into commitment hook",
+                )?;
+        }
+        if let Some(index) = writer_account_query_index.as_ref() {
+            index.record_hook_buffer(ctrl.reversible_write_sets_len());
         }
         if deep_archive.is_some() || wormdb_sender.is_some() {
             ctrl.set_deep_event_sink(Some(Box::new(NodeDeepEventSink {
@@ -12641,7 +12692,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             reversible_depth_warned_at: 0,
             account_query_index: writer_account_query_index,
             account_query_hook_cap,
-            account_query_hook_dropped_at: None,
+            account_query_hook_dropped_at: legacy_account_query_dropped_at,
             fatal_error: None,
             critical_failure: Arc::clone(&critical_failure),
             exec_stack_monitor: crate::exec_stack::ExecutionStackMonitor::for_current_thread(
@@ -12682,6 +12733,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             provider.sync_block_log()?;
             provider.replace_reversible_branch(head_info, |_, id| ctx.fork_db.shared_entry(id));
             provider.notify_finalized_tip(head_info);
+            bound_account_query_hook_buffer(&mut ctx, base_head.block_num, base_lib_num);
             tracing::info!(
                 critical = base_head.block_num,
                 if_genesis = base_lib_num,

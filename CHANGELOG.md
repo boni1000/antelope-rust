@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Features
+
+- Legacy DPoS followers now support `[http].enable_account_queries = true` (`--enable-account-queries` / `POST /v1/chain/get_accounts_by_authorizers`), serving finalized (LIB) authorizer queries off-writer with fail-closed `503` seeding and finality-stall buffer bounds, live updates on legacy LIB advancement without leaking abandoned forks, and seamless handoff into Savanna with zero missed or double-applied finalized blocks (`#294`).
+
+### Changed
+
+- Legacy DPoS startup validation (`ensure_legacy_follower_config`) now names the exact enabled offending configuration option(s) (such as `[producer].names`, `[http].enable_producer_api`, finalizer keys, `[ha_mesh]`, `[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, and `[light_webtransport]`) instead of emitting a generic rejection message (`#294`).
+
 ## [0.2.0-beta.10] - 2026-12-30
 
 This release lowers per-action WASM and host-call overhead by executing short (1–64 byte) `memcpy`, `memmove`, and `memset` calls inside the contract module (`#282`) and reducing deadline clock reads on cheap host calls during local block production and speculative execution (`#287`), fixes HTTP API acceptance and block formatting for wire-form post-quantum signatures (`#290`, closes `#286`), and keeps the build clean on Rust 1.101 Clippy (`#289`).
