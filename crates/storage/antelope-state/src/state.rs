@@ -2182,8 +2182,53 @@ impl<B: FinalizedBackend> ChainState<B> {
         lib_block_num: u32,
         allow_periodic_sync: bool,
     ) -> Result<(), StateError> {
-        self.commit_irreversible_inner(lib_block_num, None, allow_periodic_sync)?;
+        let _ = self.commit_irreversible_inner(lib_block_num, None, allow_periodic_sync, None)?;
         Ok(())
+    }
+
+    /// Persists finalized blocks through `lib_block_num` into the finalized backend and returns
+    /// permission-only [`BlockWriteSet`]s (containing only [`ChainbaseTable::Permission`]
+    /// mutations) in ascending block order for every newly finalized block with
+    /// `block_num > min_block_exclusive`.
+    ///
+    /// Materialized and returned only after the durable backend commit and overlay/WAL compaction
+    /// succeed, so a storage failure never leaks uncommitted mutations to downstream in-memory
+    /// indexes.
+    pub fn commit_irreversible_with_permission_write_sets(
+        &mut self,
+        lib_block_num: u32,
+        allow_periodic_sync: bool,
+        min_block_exclusive: u32,
+    ) -> Result<Vec<BlockWriteSet>, StateError> {
+        let (_, perm_write_sets) = self.commit_irreversible_inner(
+            lib_block_num,
+            None,
+            allow_periodic_sync,
+            Some(min_block_exclusive),
+        )?;
+        Ok(perm_write_sets)
+    }
+
+    /// Peeks currently buffered reversible blocks (spilled WAL first, then hot RAM) with
+    /// `block_num > min_block_exclusive` in ascending block order without modifying reversible
+    /// state, returning their [`BlockWriteSet`]s (either all chainbase tables when
+    /// `permission_only == false`, or only [`ChainbaseTable::Permission`] when
+    /// `permission_only == true`).
+    pub fn peek_reversible_write_sets_above(
+        &mut self,
+        min_block_exclusive: u32,
+        permission_only: bool,
+    ) -> Result<Vec<BlockWriteSet>, StateError> {
+        let (_, _, write_sets) = self
+            .reversible
+            .with_finalized_up_to(u32::MAX, |blocks, _| {
+                Ok(blocks
+                    .iter()
+                    .filter(|blk| blk.block_num > min_block_exclusive)
+                    .map(|blk| block_write_set_from_reversible(blk, permission_only))
+                    .collect())
+            })?;
+        Ok(write_sets)
     }
 
     /// Finalizes all reversible blocks with `block_num <= lib_block_num` into the persistent
@@ -2204,15 +2249,18 @@ impl<B: FinalizedBackend> ChainState<B> {
         lib_block_num: u32,
         hook: Option<&mut dyn StateCommitmentHook>,
     ) -> Result<Vec<Option<Checksum256>>, StateError> {
-        self.commit_irreversible_inner(lib_block_num, hook, true)
+        let (commitments, _) = self.commit_irreversible_inner(lib_block_num, hook, true, None)?;
+        Ok(commitments)
     }
 
+    #[allow(clippy::type_complexity)]
     fn commit_irreversible_inner(
         &mut self,
         lib_block_num: u32,
         hook: Option<&mut dyn StateCommitmentHook>,
         allow_periodic_sync: bool,
-    ) -> Result<Vec<Option<Checksum256>>, StateError> {
+        collect_perm_ws_above: Option<u32>,
+    ) -> Result<(Vec<Option<Checksum256>>, Vec<BlockWriteSet>), StateError> {
         if self.speculative_block_open || !self.undo_frames.is_empty() {
             return Err(StateError::InvalidOperation(format!(
                 "cannot commit_irreversible while {} undo session(s) are open (speculative_block_open={})",
@@ -2231,205 +2279,200 @@ impl<B: FinalizedBackend> ChainState<B> {
         let live_overlay_bytes = &mut self.live_overlay_bytes;
         let committed_lib_ref = &self.committed_lib;
 
-        let (spilled_count, hot_count, (commitments, max_finalized_bn, slot_op_counts, empty)) =
-            self.reversible
-                .with_finalized_up_to(lib_block_num, |blocks, spilled_count| {
-                    if blocks.is_empty() {
-                        return Ok((
-                            Vec::new(),
-                            *committed_lib_ref,
-                            [0usize; NUM_STORAGE_SLOTS],
-                            true,
-                        ));
-                    }
+        let (
+            spilled_count,
+            hot_count,
+            (commitments, perm_write_sets, max_finalized_bn, slot_op_counts, empty),
+        ) = self
+            .reversible
+            .with_finalized_up_to(lib_block_num, |blocks, spilled_count| {
+                if blocks.is_empty() {
+                    return Ok((
+                        Vec::new(),
+                        Vec::new(),
+                        *committed_lib_ref,
+                        [0usize; NUM_STORAGE_SLOTS],
+                        true,
+                    ));
+                }
 
-                    // Step 1: Run optional commitment hook across all newly finalized blocks STRICTLY BEFORE
-                    // touching the durable backend, so a hook failure never pollutes persistent storage.
-                    let mut commitments = Vec::with_capacity(blocks.len());
-                    if let Some(h) = hook {
-                        for blk in blocks {
-                            let mutations = blk
-                                .forward_ops
-                                .iter()
-                                .filter_map(|op| match op {
-                                    StorageWriteOp::Put { slot, key, value } => slot
-                                        .as_chainbase_table()
-                                        .map(|table| TableMutation::Upsert {
-                                            table,
-                                            key: key.clone(),
-                                            value: value.clone(),
-                                        }),
-                                    StorageWriteOp::Delete { slot, key } => slot
-                                        .as_chainbase_table()
-                                        .map(|table| TableMutation::Delete {
-                                            table,
-                                            key: key.clone(),
-                                        }),
-                                })
-                                .collect();
-                            let ws = BlockWriteSet {
-                                block_num: blk.block_num,
-                                block_id: blk.block_id,
-                                mutations,
+                // Step 1: Run optional commitment hook across all newly finalized blocks STRICTLY BEFORE
+                // touching the durable backend, so a hook failure never pollutes persistent storage.
+                let mut commitments = Vec::with_capacity(blocks.len());
+                if let Some(h) = hook {
+                    for blk in blocks {
+                        let ws = block_write_set_from_reversible(blk, false);
+                        commitments.push(h.on_irreversible_write_set(&ws)?);
+                    }
+                }
+
+                // Step 2: Atomic finalized backend commit. Bucket ops by `StorageSlot` (each
+                // block's `forward_ops` is already sorted by `(slot, key)` so Rust's driftsort
+                // merges runs in near-O(N)), deduplicate keeping the final write per key in
+                // ascending block order, and deliver strictly sorted per-slot slices to MDBX.
+                let total_raw_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
+                let mut slot_op_counts = [0usize; NUM_STORAGE_SLOTS];
+                let combined_refs: Vec<&StorageWriteOp> = if total_raw_ops == 0 {
+                    Vec::new()
+                } else {
+                    let mut per_slot: [Vec<(&[u8], usize, &StorageWriteOp)>; NUM_STORAGE_SLOTS] =
+                        std::array::from_fn(|_| Vec::new());
+                    let mut seq = 0usize;
+                    for blk in blocks {
+                        for op in &blk.forward_ops {
+                            let (slot, key) = match op {
+                                StorageWriteOp::Put { slot, key, .. }
+                                | StorageWriteOp::Delete { slot, key } => (*slot, key.as_slice()),
                             };
-                            commitments.push(h.on_irreversible_write_set(&ws)?);
+                            per_slot[slot as usize].push((key, seq, op));
+                            seq += 1;
                         }
                     }
+                    let mut deduped = Vec::with_capacity(total_raw_ops);
+                    for (slot_idx, bucket) in per_slot.iter_mut().enumerate() {
+                        if bucket.is_empty() {
+                            continue;
+                        }
+                        if blocks.len() > 1 {
+                            bucket.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+                        }
+                        let start_len = deduped.len();
+                        for idx in 0..bucket.len() {
+                            let is_last_for_key =
+                                idx + 1 == bucket.len() || bucket[idx].0 != bucket[idx + 1].0;
+                            if is_last_for_key {
+                                deduped.push(bucket[idx].2);
+                            }
+                        }
+                        slot_op_counts[slot_idx] = deduped.len() - start_len;
+                    }
+                    deduped
+                };
 
-                    // Step 2: Atomic finalized backend commit. Bucket ops by `StorageSlot` (each
-                    // block's `forward_ops` is already sorted by `(slot, key)` so Rust's driftsort
-                    // merges runs in near-O(N)), deduplicate keeping the final write per key in
-                    // ascending block order, and deliver strictly sorted per-slot slices to MDBX.
-                    let total_raw_ops: usize = blocks.iter().map(|b| b.forward_ops.len()).sum();
-                    let mut slot_op_counts = [0usize; NUM_STORAGE_SLOTS];
-                    let combined_refs: Vec<&StorageWriteOp> = if total_raw_ops == 0 {
-                        Vec::new()
-                    } else {
-                        let mut per_slot: [Vec<(&[u8], usize, &StorageWriteOp)>;
-                            NUM_STORAGE_SLOTS] = std::array::from_fn(|_| Vec::new());
-                        let mut seq = 0usize;
-                        for blk in blocks {
-                            for op in &blk.forward_ops {
-                                let (slot, key) = match op {
+                let finalized_blocks = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
+                let next_since_sync = lib_commits_since_sync.saturating_add(finalized_blocks);
+                let force_durable = if lib_sync_interval <= 1 {
+                    true
+                } else {
+                    allow_periodic_sync && next_since_sync >= lib_sync_interval
+                };
+                let use_async_barrier = force_durable && async_periodic_sync;
+                let durability_override =
+                    (force_durable && !use_async_barrier).then_some(DurabilityMode::Durable);
+                if combined_refs.is_empty() {
+                    if force_durable && *lib_commits_since_sync > 0 {
+                        if use_async_barrier {
+                            backend.sync_async()?;
+                        } else {
+                            backend.sync()?;
+                        }
+                    }
+                } else {
+                    backend.apply_batch_refs(&combined_refs, durability_override)?;
+                    if use_async_barrier {
+                        backend.sync_async()?;
+                    }
+                }
+                if force_durable {
+                    *lib_commits_since_sync = 0;
+                } else {
+                    *lib_commits_since_sync = next_since_sync;
+                }
+
+                let max_finalized_bn = blocks
+                    .iter()
+                    .map(|b| b.block_num)
+                    .max()
+                    .unwrap_or(*committed_lib_ref);
+
+                // Fast path when `spilled_count == 0`: subsequent `pop_hot_finalized` is
+                // infallible, so compact `live_overlay` immediately while we still hold the
+                // per-slot slices (linear `retain` for dense flushes, targeted lookup for
+                // sparse single-block flushes).
+                if spilled_count == 0 {
+                    let mut offset = 0usize;
+                    for (slot_idx, &count) in slot_op_counts.iter().enumerate() {
+                        let slice = &combined_refs[offset..offset + count];
+                        offset += count;
+                        if count == 0 {
+                            continue;
+                        }
+                        tombstone_skips[slot_idx].clear();
+                        let map = &mut live_overlay[slot_idx];
+                        if map.is_empty() {
+                            continue;
+                        }
+                        if count.saturating_mul(4) >= map.len() {
+                            let live_set = &mut live_overlay_live[slot_idx];
+                            let tombstones = &mut live_overlay_tombstones[slot_idx];
+                            map.retain(|k, entry| {
+                                if entry
+                                    .modified_at_block
+                                    .is_some_and(|bn| bn <= max_finalized_bn)
+                                {
+                                    if entry.value.is_none() {
+                                        *tombstones = tombstones.saturating_sub(1);
+                                    } else {
+                                        live_set.remove(k.as_slice());
+                                    }
+                                    *live_overlay_bytes = live_overlay_bytes
+                                        .saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        } else {
+                            for op in slice {
+                                let (slot, key) = match *op {
                                     StorageWriteOp::Put { slot, key, .. }
                                     | StorageWriteOp::Delete { slot, key } => {
                                         (*slot, key.as_slice())
                                     }
                                 };
-                                per_slot[slot as usize].push((key, seq, op));
-                                seq += 1;
-                            }
-                        }
-                        let mut deduped = Vec::with_capacity(total_raw_ops);
-                        for (slot_idx, bucket) in per_slot.iter_mut().enumerate() {
-                            if bucket.is_empty() {
-                                continue;
-                            }
-                            if blocks.len() > 1 {
-                                bucket.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-                            }
-                            let start_len = deduped.len();
-                            for idx in 0..bucket.len() {
-                                let is_last_for_key =
-                                    idx + 1 == bucket.len() || bucket[idx].0 != bucket[idx + 1].0;
-                                if is_last_for_key {
-                                    deduped.push(bucket[idx].2);
-                                }
-                            }
-                            slot_op_counts[slot_idx] = deduped.len() - start_len;
-                        }
-                        deduped
-                    };
-
-                    let finalized_blocks = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
-                    let next_since_sync = lib_commits_since_sync.saturating_add(finalized_blocks);
-                    let force_durable = if lib_sync_interval <= 1 {
-                        true
-                    } else {
-                        allow_periodic_sync && next_since_sync >= lib_sync_interval
-                    };
-                    let use_async_barrier = force_durable && async_periodic_sync;
-                    let durability_override =
-                        (force_durable && !use_async_barrier).then_some(DurabilityMode::Durable);
-                    if combined_refs.is_empty() {
-                        if force_durable && *lib_commits_since_sync > 0 {
-                            if use_async_barrier {
-                                backend.sync_async()?;
-                            } else {
-                                backend.sync()?;
-                            }
-                        }
-                    } else {
-                        backend.apply_batch_refs(&combined_refs, durability_override)?;
-                        if use_async_barrier {
-                            backend.sync_async()?;
-                        }
-                    }
-                    if force_durable {
-                        *lib_commits_since_sync = 0;
-                    } else {
-                        *lib_commits_since_sync = next_since_sync;
-                    }
-
-                    let max_finalized_bn = blocks
-                        .iter()
-                        .map(|b| b.block_num)
-                        .max()
-                        .unwrap_or(*committed_lib_ref);
-
-                    // Fast path when `spilled_count == 0`: subsequent `pop_hot_finalized` is
-                    // infallible, so compact `live_overlay` immediately while we still hold the
-                    // per-slot slices (linear `retain` for dense flushes, targeted lookup for
-                    // sparse single-block flushes).
-                    if spilled_count == 0 {
-                        let mut offset = 0usize;
-                        for (slot_idx, &count) in slot_op_counts.iter().enumerate() {
-                            let slice = &combined_refs[offset..offset + count];
-                            offset += count;
-                            if count == 0 {
-                                continue;
-                            }
-                            tombstone_skips[slot_idx].clear();
-                            let map = &mut live_overlay[slot_idx];
-                            if map.is_empty() {
-                                continue;
-                            }
-                            if count.saturating_mul(4) >= map.len() {
-                                let live_set = &mut live_overlay_live[slot_idx];
-                                let tombstones = &mut live_overlay_tombstones[slot_idx];
-                                map.retain(|k, entry| {
-                                    if entry
+                                if let Some(old) = live_overlay[slot_idx].get(key)
+                                    && old
                                         .modified_at_block
                                         .is_some_and(|bn| bn <= max_finalized_bn)
-                                    {
-                                        if entry.value.is_none() {
-                                            *tombstones = tombstones.saturating_sub(1);
-                                        } else {
-                                            live_set.remove(k.as_slice());
-                                        }
-                                        *live_overlay_bytes = live_overlay_bytes
-                                            .saturating_sub(overlay_kv_bytes(k.as_slice(), entry));
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                            } else {
-                                for op in slice {
-                                    let (slot, key) = match *op {
-                                        StorageWriteOp::Put { slot, key, .. }
-                                        | StorageWriteOp::Delete { slot, key } => {
-                                            (*slot, key.as_slice())
-                                        }
-                                    };
-                                    if let Some(old) = live_overlay[slot_idx].get(key)
-                                        && old
-                                            .modified_at_block
-                                            .is_some_and(|bn| bn <= max_finalized_bn)
-                                    {
-                                        overlay_remove_tracked(
-                                            live_overlay,
-                                            live_overlay_live,
-                                            tombstone_skips,
-                                            live_overlay_tombstones,
-                                            live_overlay_bytes,
-                                            slot,
-                                            key,
-                                        );
-                                    }
+                                {
+                                    overlay_remove_tracked(
+                                        live_overlay,
+                                        live_overlay_live,
+                                        tombstone_skips,
+                                        live_overlay_tombstones,
+                                        live_overlay_bytes,
+                                        slot,
+                                        key,
+                                    );
                                 }
                             }
                         }
                     }
+                }
 
-                    Ok((commitments, max_finalized_bn, slot_op_counts, false))
-                })?;
+                let perm_write_sets = match collect_perm_ws_above {
+                    Some(min_exclusive) => blocks
+                        .iter()
+                        .filter(|blk| blk.block_num > min_exclusive)
+                        .map(|blk| block_write_set_from_reversible(blk, true))
+                        .collect(),
+                    None => Vec::new(),
+                };
+
+                Ok((
+                    commitments,
+                    perm_write_sets,
+                    max_finalized_bn,
+                    slot_op_counts,
+                    false,
+                ))
+            })?;
 
         if empty {
             if lib_block_num > self.committed_lib {
                 self.committed_lib = lib_block_num;
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         // Step 3: Prune reversible/WAL metadata (resets WAL before popping metadata), then
@@ -2477,7 +2520,7 @@ impl<B: FinalizedBackend> ChainState<B> {
         if lib_block_num > self.committed_lib {
             self.committed_lib = lib_block_num;
         }
-        Ok(commitments)
+        Ok((commitments, perm_write_sets))
     }
 
     // ========================================================================
@@ -7473,6 +7516,41 @@ fn decode_idx_long_double_sec_slice(
     Ok(Some((pk, Float128Key::from_bytes(raw_bits)?)))
 }
 
+fn block_write_set_from_reversible(blk: &ReversibleBlock, permission_only: bool) -> BlockWriteSet {
+    let mutations = blk
+        .forward_ops
+        .iter()
+        .filter_map(|op| match op {
+            StorageWriteOp::Put { slot, key, value } => {
+                if permission_only && *slot != StorageSlot::Permission {
+                    return None;
+                }
+                slot.as_chainbase_table()
+                    .map(|table| TableMutation::Upsert {
+                        table,
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
+            }
+            StorageWriteOp::Delete { slot, key } => {
+                if permission_only && *slot != StorageSlot::Permission {
+                    return None;
+                }
+                slot.as_chainbase_table()
+                    .map(|table| TableMutation::Delete {
+                        table,
+                        key: key.clone(),
+                    })
+            }
+        })
+        .collect();
+    BlockWriteSet {
+        block_num: blk.block_num,
+        block_id: blk.block_id,
+        mutations,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9512,5 +9590,160 @@ mod tests {
         assert_eq!(state.undo_journal_capacity(), UNDO_JOURNAL_SHRINK_FLOOR);
         assert_eq!(state.dirty_entries_capacity(), DIRTY_ENTRIES_SHRINK_FLOOR);
         assert!(state.dirty_index_total_capacity() <= DIRTY_INDEX_SHRINK_HIGH_WATER);
+    }
+
+    #[test]
+    fn commit_irreversible_with_permission_write_sets_and_peek_cover_wal_and_hot_blocks() {
+        let wal_dir = tempfile::tempdir().unwrap();
+        let limits = ReversibleLimits {
+            max_in_memory_blocks: 2,
+            max_resident_bytes: 0,
+            wal_spill_dir: Some(wal_dir.path().to_path_buf()),
+            ..ReversibleLimits::default()
+        };
+        let mut state = ChainState::new_in_memory(limits);
+
+        // Blocks 1..=5: blocks 1..=3 spill to WAL, blocks 4..=5 stay hot in RAM.
+        // Block 1: permission upsert + account upsert
+        // Block 2: account upsert only (empty permission write set still emitted)
+        // Block 3: permission delete
+        // Block 4: permission upsert + account upsert
+        // Block 5: permission upsert
+        let perm_key_1 = crate::encode_permission_key(10, 1);
+        let perm_key_2 = crate::encode_permission_key(20, 2);
+        for (bn, ops) in [
+            (
+                1u32,
+                vec![
+                    (
+                        ChainbaseTable::Account,
+                        encode_u64_key(1).to_vec(),
+                        Some(b"acct1".to_vec()),
+                    ),
+                    (
+                        ChainbaseTable::Permission,
+                        perm_key_1.to_vec(),
+                        Some(b"perm1".to_vec()),
+                    ),
+                ],
+            ),
+            (
+                2,
+                vec![(
+                    ChainbaseTable::Account,
+                    encode_u64_key(2).to_vec(),
+                    Some(b"acct2".to_vec()),
+                )],
+            ),
+            (
+                3,
+                vec![(ChainbaseTable::Permission, perm_key_1.to_vec(), None)],
+            ),
+            (
+                4,
+                vec![
+                    (
+                        ChainbaseTable::Account,
+                        encode_u64_key(4).to_vec(),
+                        Some(b"acct4".to_vec()),
+                    ),
+                    (
+                        ChainbaseTable::Permission,
+                        perm_key_2.to_vec(),
+                        Some(b"perm4".to_vec()),
+                    ),
+                ],
+            ),
+            (
+                5,
+                vec![(
+                    ChainbaseTable::Permission,
+                    perm_key_2.to_vec(),
+                    Some(b"perm5".to_vec()),
+                )],
+            ),
+        ] {
+            let mut blk = state.open_block_session().unwrap();
+            for (table, key, val) in ops {
+                match val {
+                    Some(v) => blk.put(table, &key, &v).unwrap(),
+                    None => {
+                        let _ = blk.delete(table, &key).unwrap();
+                    }
+                }
+            }
+            blk.commit_block_without_write_set(bn, Checksum256::from([bn as u8; 32]))
+                .unwrap();
+        }
+        assert!(state.spillover_stats().blocks_spilled_to_wal >= 1);
+
+        // Non-destructive peek above block 2: permission-only vs full chainbase tables.
+        let peek_perm = state.peek_reversible_write_sets_above(2, true).unwrap();
+        let peek_nums: Vec<u32> = peek_perm.iter().map(|ws| ws.block_num).collect();
+        assert_eq!(peek_nums, vec![3, 4, 5]);
+        assert!(peek_perm.iter().all(|ws| {
+            ws.mutations.iter().all(|m| {
+                matches!(
+                    m,
+                    TableMutation::Upsert {
+                        table: ChainbaseTable::Permission,
+                        ..
+                    } | TableMutation::Delete {
+                        table: ChainbaseTable::Permission,
+                        ..
+                    }
+                )
+            })
+        }));
+        let peek_full = state.peek_reversible_write_sets_above(3, false).unwrap();
+        assert_eq!(peek_full.len(), 2);
+        assert_eq!(peek_full[0].block_num, 4);
+        assert_eq!(peek_full[0].mutations.len(), 2);
+        assert_eq!(state.reversible_block_count(), 5);
+
+        // Commit blocks 1..=3 with min_block_exclusive = 0: covers WAL blocks, includes empty
+        // block 2, and omits non-permission mutations from block 1.
+        let ws_1_3 = state
+            .commit_irreversible_with_permission_write_sets(3, true, 0)
+            .unwrap();
+        assert_eq!(
+            ws_1_3.iter().map(|w| w.block_num).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            ws_1_3[0].mutations,
+            vec![TableMutation::Upsert {
+                table: ChainbaseTable::Permission,
+                key: perm_key_1.to_vec(),
+                value: b"perm1".to_vec(),
+            }]
+        );
+        assert!(ws_1_3[1].mutations.is_empty());
+        assert_eq!(
+            ws_1_3[2].mutations,
+            vec![TableMutation::Delete {
+                table: ChainbaseTable::Permission,
+                key: perm_key_1.to_vec(),
+            }]
+        );
+
+        // Commit blocks 4..=5 with min_block_exclusive = 4: filters out block 4 and returns only 5.
+        let ws_5 = state
+            .commit_irreversible_with_permission_write_sets(5, true, 4)
+            .unwrap();
+        assert_eq!(
+            ws_5.iter().map(|w| w.block_num).collect::<Vec<_>>(),
+            vec![5]
+        );
+        assert_eq!(
+            ws_5[0].mutations,
+            vec![TableMutation::Upsert {
+                table: ChainbaseTable::Permission,
+                key: perm_key_2.to_vec(),
+                value: b"perm5".to_vec(),
+            }]
+        );
+        assert_eq!(state.committed_lib_block_num(), 5);
+        assert_eq!(state.reversible_block_count(), 0);
     }
 }

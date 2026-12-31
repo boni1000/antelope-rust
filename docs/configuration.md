@@ -79,9 +79,11 @@ resume once the first proper Savanna checkpoint commits.
 
 HTTP `head` mode (all backends, including `mem`, served from reversible head on the
 chain writer's query lane), opt-in `speculative` mode (all backends, keeping accepted
-pending writes in the pending speculative block), and `irreversible` mode (`mdbx`/`redb`,
-served off-writer at LIB) all serve full chain-state reads and speculative transactions
-before the handoff
+pending writes in the pending speculative block), `irreversible` mode (`mdbx`/`redb`,
+served off-writer at LIB), and opt-in `[http].enable_account_queries = true` (all
+backends, serving `/v1/chain/get_accounts_by_authorizers` from the off-writer finalized
+authorizer index with seamless continuity across the Savanna handoff) all work before
+the handoff
 (see [APIs & Monitoring](./apis-and-monitoring.md#writer-api-queue-abi-deadlines--finalized-read-mode)).
 Starting from a plain legacy `genesis.json` or resuming with an existing populated
 on-disk SHiP archive records legacy DPoS SHiP history immediately (published at head on
@@ -90,7 +92,9 @@ continues across the Savanna handoff. Starting from a legacy snapshot with an em
 RAM-only SHiP store begins recording only once the node hands off to Savanna (writing
 `initial_state` on disk when `[ship].initial_state = "full"` and `chain_state_history = true`;
 bootstrap an indexer from a snapshot if the stream has no initial state). Do not configure
-production, finalizer keys, HA, indexing or WebTransport light proofs on a legacy start.
+production (`[producer].names`, `[http].enable_producer_api`), finalizer keys, `[ha_mesh]`,
+`[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, or `[light_webtransport]` on a
+legacy start.
 
 ### `[node]`
 
