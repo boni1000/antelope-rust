@@ -5,20 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.2.0-beta.11] - 2026-12-31
+
+This release enables `[http].enable_account_queries = true` (`POST /v1/chain/get_accounts_by_authorizers`) on legacy DPoS followers with seamless handoff into Savanna and clearer legacy startup config errors (`#296`, closes `#294`), adds Spring-compatible opt-in `POST /v1/chain/get_transaction_status` finality tracking across both Savanna and legacy DPoS with estimated storage-budget accounting (`#297`, `#298`, closes `#295`), and shrinks `HostError` and host-dispatch `Result` to `<= 32` bytes with a compile-time layout guard (`#186`).
+
 ### Upgrade & Operator Notes
 
-- **Opt-in `POST /v1/chain/get_transaction_status` & rollback (`#295`):**
+- **Drop-in upgrade from `v0.2.0-beta.10`:** No storage format changes were introduced. Legacy DPoS followers can now leave `[http].enable_account_queries = true` enabled cleanly across startup and the live Savanna handoff (`#296`).
+- **Opt-in `POST /v1/chain/get_transaction_status` & rollback (`#297`, `#298`, closes `#295`):**
   - Enable on any node role (including block producers and `[http].read_mode = "irreversible"`) by setting `[http].transaction_finality_status_max_storage_size_gb = 1` (or higher; `0` disables the endpoint with `404` and omits it from `/v1/node/get_supported_apis`), with optional `transaction_finality_status_success_duration_sec` (default `180`) and `transaction_finality_status_failure_duration_sec` (default `180`).
   - **Rollback:** `v0.2.0-beta.10` and earlier enforce `deny_unknown_fields` on `[http]`, so remove all `transaction_finality_status_*` keys from `node-config.toml` before rolling back to `v0.2.0-beta.10` or earlier.
 
 ### Features
 
-- Legacy DPoS followers now support `[http].enable_account_queries = true` (`--enable-account-queries` / `POST /v1/chain/get_accounts_by_authorizers`), serving finalized (LIB) authorizer queries off-writer with fail-closed `503` seeding and finality-stall buffer bounds, live updates on legacy LIB advancement without leaking abandoned forks, and seamless handoff into Savanna with zero missed or double-applied finalized blocks (`#294`).
-- Spring-compatible `POST /v1/chain/get_transaction_status` and in-memory transaction finality status tracking (`#295`): opt-in via `[http].transaction_finality_status_max_storage_size_gb` (`--transaction-finality-status-max-storage-size-gb`, default `0` = off), `transaction_finality_status_success_duration_sec` (`--transaction-finality-status-success-duration-sec`, default `180`), and `transaction_finality_status_failure_duration_sec` (`--transaction-finality-status-failure-duration-sec`, default `180`), permitted on any node role and `[http].read_mode`. Serves status lookups off the chain writer (`RwLock`-backed `TrxFinalityStatusTracker`) across both Savanna and legacy DPoS (retaining tracked state seamlessly across the live Savanna handoff), derives exact Spring states (`LOCALLY_APPLIED`, `IN_BLOCK`, `IRREVERSIBLE`, `FORKED_OUT`, `FAILED`, `UNKNOWN`) and wire fields (preserving `block_*` on `FORKED_OUT` and expired-after-forked-out `FAILED` while omitting them on `LOCALLY_APPLIED`, expired-while-speculative `FAILED`, and `UNKNOWN`), enforces strict Spring request body/ID validation (`400` `3200006`), sweeps expired entries by success/failure duration, and evicts oldest block groups down to 90% under storage pressure. The budget counts an estimated 448 bytes per tracked transaction and covers everything the tracker keeps, also while no blocks arrive.
+- Legacy DPoS followers now support `[http].enable_account_queries = true` (`--enable-account-queries` / `POST /v1/chain/get_accounts_by_authorizers`), serving finalized (LIB) authorizer queries off-writer with fail-closed `503` seeding and finality-stall buffer bounds, live updates on legacy LIB advancement without leaking abandoned forks, and seamless handoff into Savanna with zero missed or double-applied finalized blocks (`#296`, closes `#294`).
+- Spring-compatible `POST /v1/chain/get_transaction_status` and in-memory transaction finality status tracking (`#297`, `#298`, closes `#295`): opt-in via `[http].transaction_finality_status_max_storage_size_gb` (`--transaction-finality-status-max-storage-size-gb`, default `0` = off), `transaction_finality_status_success_duration_sec` (`--transaction-finality-status-success-duration-sec`, default `180`), and `transaction_finality_status_failure_duration_sec` (`--transaction-finality-status-failure-duration-sec`, default `180`), permitted on any node role and `[http].read_mode`. Serves status lookups off the chain writer (`RwLock`-backed `TrxFinalityStatusTracker`) across both Savanna and legacy DPoS (retaining tracked state seamlessly across the live Savanna handoff), derives exact Spring states (`LOCALLY_APPLIED`, `IN_BLOCK`, `IRREVERSIBLE`, `FORKED_OUT`, `FAILED`, `UNKNOWN`) and wire fields (preserving `block_*` on `FORKED_OUT` and expired-after-forked-out `FAILED` while omitting them on `LOCALLY_APPLIED`, expired-while-speculative `FAILED`, and `UNKNOWN`), enforces strict Spring request body/ID validation (`400` `3200006`), sweeps expired entries by success/failure duration, and evicts oldest block groups down to 90% under storage pressure. The storage budget counts an estimated 448 bytes per tracked transaction and covers all tracked state including while no blocks arrive; real memory use can briefly exceed the budget while the hash table grows, so leave headroom.
 
 ### Changed
 
-- Legacy DPoS startup validation (`ensure_legacy_follower_config`) now names the exact enabled offending configuration option(s) (such as `[producer].names`, `[http].enable_producer_api`, finalizer keys, `[ha_mesh]`, `[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, and `[light_webtransport]`) instead of emitting a generic rejection message (`#294`).
+- Legacy DPoS startup validation (`ensure_legacy_follower_config`) now names the exact enabled offending configuration option(s) (such as `[producer].names`, `[http].enable_producer_api`, finalizer keys, `[ha_mesh]`, `[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, and `[light_webtransport]`) instead of emitting a generic rejection message (`#296`, `#294`).
+
+### Performance
+
+- Boxed cold `HostError` payloads (`PrivilegedRequired`, `ProtocolFeatureInactive`) and added a 64-bit compile-time size assertion so `HostError` and `Result<Option<u64>, HostError>` stay `<= 32` bytes across host-call dispatch, with unchanged error conditions and messages (`#186`).
 
 ## [0.2.0-beta.10] - 2026-12-30
 
