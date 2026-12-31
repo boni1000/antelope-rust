@@ -1585,9 +1585,12 @@ async fn legacy_genesis_archive_handoff_allows_producer_and_api_config() -> Resu
     .await
     .err()
     .context("expected pre-Savanna legacy archive with producer config to fail")?;
+    let msg = format!("{err:#}");
     assert!(
-        format!("{err:#}").contains("legacy DPoS is follower-only"),
-        "unexpected error: {err:#}"
+        msg.contains("legacy DPoS is follower-only")
+            && msg.contains("[producer].names")
+            && msg.contains("[http].enable_producer_api"),
+        "unexpected error: {msg}"
     );
     Ok(())
 }
@@ -6849,6 +6852,641 @@ async fn legacy_writer_send_transaction2_retry_trx_slow_lib_fork_rollback_and_re
     drop(peer);
     node.shutdown();
     node.wait_stopped().await?;
+    Ok(())
+}
+
+#[test]
+fn ensure_legacy_follower_config_names_exact_offending_options_and_allows_account_queries()
+-> Result<()> {
+    struct DummyThresholdSigner;
+    impl antelope_finality::FinalizerVoteSigner for DummyThresholdSigner {
+        fn public_key(&self) -> antelope_crypto::BlsPublicKey {
+            antelope_crypto::BlsPublicKey([0u8; 96])
+        }
+        fn sign_vote(
+            &self,
+            _block_id: Checksum256,
+            _finality_digest: &Checksum256,
+            _strong: bool,
+            _proposed_fsi: &antelope_finality::FinalizerSafetyInfo,
+        ) -> std::result::Result<antelope_crypto::BlsSignature, antelope_finality::FinalityError>
+        {
+            unreachable!("not invoked by config validation")
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let base_cfg = test_config(tmp.path().join("node"), ReplayBackendKind::Mem);
+    let base_prod = ProducerNodeConfig::default();
+    let base_storage = NodeStorageConfig::default();
+    let empty_keys = LocalKeyStore::new();
+    let no_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>> = None;
+
+    // Default follower config and `enable_account_queries = true` are accepted on legacy DPoS.
+    ensure_legacy_follower_config(
+        &base_cfg,
+        &base_prod,
+        &base_storage,
+        &empty_keys,
+        &no_signer,
+    )?;
+    let acct_q_prod = ProducerNodeConfig {
+        enable_account_queries: true,
+        ..Default::default()
+    };
+    ensure_legacy_follower_config(
+        &base_cfg,
+        &acct_q_prod,
+        &base_storage,
+        &empty_keys,
+        &no_signer,
+    )?;
+
+    // 1. Encrypted-only genesis P2P check.
+    let err = ensure_legacy_follower_config(
+        &base_cfg,
+        &base_prod,
+        &NodeStorageConfig {
+            genesis_peer_requires_tls: true,
+            ..Default::default()
+        },
+        &empty_keys,
+        &no_signer,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("encrypted-only genesis P2P"), "{err}");
+
+    // 2. Production / finalizer / HA checks name the exact offending option(s).
+    let mut keys_with_fin = LocalKeyStore::new();
+    keys_with_fin.insert_finalizer_bls_key([1u8; 32])?;
+    let ha_cfg: crate::ha_mesh::HaMeshConfig = serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "node_id": "node-1",
+        "listen": "127.0.0.1:19443",
+        "identity_key_file": "id.key",
+        "state_file": "ha_state.dat"
+    }))?;
+    let some_signer: Option<Arc<dyn antelope_finality::FinalizerVoteSigner>> =
+        Some(Arc::new(DummyThresholdSigner));
+
+    let savanna_only_cases: Vec<(&str, ProducerNodeConfig, &LocalKeyStore, &Option<_>)> = vec![
+        (
+            "[producer].names",
+            ProducerNodeConfig {
+                producer_names: vec![Name::from_str("eosio")?],
+                ..Default::default()
+            },
+            &empty_keys,
+            &no_signer,
+        ),
+        (
+            "[http].enable_producer_api",
+            ProducerNodeConfig {
+                enable_producer_api: true,
+                ..Default::default()
+            },
+            &empty_keys,
+            &no_signer,
+        ),
+        (
+            "finalizer keys ([producer].signature_providers)",
+            ProducerNodeConfig::default(),
+            &keys_with_fin,
+            &no_signer,
+        ),
+        (
+            "[ha_mesh]",
+            ProducerNodeConfig {
+                ha_mesh: Some(ha_cfg.clone()),
+                ..Default::default()
+            },
+            &empty_keys,
+            &no_signer,
+        ),
+        (
+            "HA threshold signer",
+            ProducerNodeConfig::default(),
+            &empty_keys,
+            &some_signer,
+        ),
+    ];
+    let all_savanna_labels: Vec<&str> = savanna_only_cases.iter().map(|(l, _, _, _)| *l).collect();
+    for (expected, prod, keys, signer) in &savanna_only_cases {
+        let err = ensure_legacy_follower_config(&base_cfg, prod, &base_storage, keys, signer)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("legacy DPoS is follower-only"), "{err}");
+        assert!(err.contains(expected), "missing {expected} in: {err}");
+        for other in &all_savanna_labels {
+            if other != expected {
+                assert!(
+                    !err.contains(other),
+                    "unexpected {other} when only {expected} was set: {err}"
+                );
+            }
+        }
+    }
+    // Combined savanna-only options list every enabled offender.
+    let combined_savanna = ensure_legacy_follower_config(
+        &base_cfg,
+        &ProducerNodeConfig {
+            producer_names: vec![Name::from_str("eosio")?],
+            enable_producer_api: true,
+            ha_mesh: Some(ha_cfg),
+            ..Default::default()
+        },
+        &base_storage,
+        &keys_with_fin,
+        &some_signer,
+    )
+    .unwrap_err()
+    .to_string();
+    for label in &all_savanna_labels {
+        assert!(
+            combined_savanna.contains(label),
+            "missing {label} in combined error: {combined_savanna}"
+        );
+    }
+
+    // 3. Unsupported services checks name exact offending option(s) without blocking account queries.
+    let wt_cfg = crate::light_webtransport::LightWebTransportConfig {
+        listen: "127.0.0.1:4433".parse()?,
+        certificate: None,
+        private_key: None,
+        public_url: None,
+    };
+    let mut cfg_deep = base_cfg.clone();
+    cfg_deep.deep_api = Some(crate::config::DeepApiRuntimeConfig::new(
+        "127.0.0.1:9091".parse()?,
+    ));
+    let mut cfg_worm = base_cfg.clone();
+    cfg_worm.wormdb = Some(crate::wormwire::WormDbPushConfig::default());
+    let mut cfg_commit = base_cfg.clone();
+    cfg_commit.state_commitment_hook = true;
+
+    let service_cases = [
+        ("[deep_api]", cfg_deep, acct_q_prod.clone()),
+        ("[wormdb]", cfg_worm, acct_q_prod.clone()),
+        (
+            "[node].state_commitment_hook",
+            cfg_commit,
+            acct_q_prod.clone(),
+        ),
+        (
+            "[light_webtransport]",
+            base_cfg.clone(),
+            ProducerNodeConfig {
+                enable_account_queries: true,
+                light_webtransport: Some(wt_cfg.clone()),
+                ..Default::default()
+            },
+        ),
+    ];
+    let all_service_labels: Vec<&str> = service_cases.iter().map(|(l, _, _)| *l).collect();
+    for (expected, cfg, prod) in &service_cases {
+        let err = ensure_legacy_follower_config(cfg, prod, &base_storage, &empty_keys, &no_signer)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "missing {expected} in: {err}");
+        assert!(
+            !err.contains("enable_account_queries"),
+            "enable_account_queries must not be listed as offending: {err}"
+        );
+        for other in &all_service_labels {
+            if other != expected {
+                assert!(
+                    !err.contains(other),
+                    "unexpected {other} when only {expected} was set: {err}"
+                );
+            }
+        }
+    }
+    let mut cfg_all_services = base_cfg;
+    cfg_all_services.deep_api = Some(crate::config::DeepApiRuntimeConfig::new(
+        "127.0.0.1:9091".parse()?,
+    ));
+    cfg_all_services.wormdb = Some(crate::wormwire::WormDbPushConfig::default());
+    cfg_all_services.state_commitment_hook = true;
+    let combined_services = ensure_legacy_follower_config(
+        &cfg_all_services,
+        &ProducerNodeConfig {
+            enable_account_queries: true,
+            light_webtransport: Some(wt_cfg),
+            ..Default::default()
+        },
+        &base_storage,
+        &empty_keys,
+        &no_signer,
+    )
+    .unwrap_err()
+    .to_string();
+    for label in &all_service_labels {
+        assert!(
+            combined_services.contains(label),
+            "missing {label} in combined error: {combined_services}"
+        );
+    }
+    Ok(())
+}
+
+/// Polls `POST /v1/chain/get_accounts_by_authorizers` until the index finishes seeding, asserting
+/// that every intermediate response is strictly HTTP 503.
+async fn wait_account_query_ready(
+    client: &reqwest::Client,
+    base: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, value) =
+            post_chain_api(client, base, "get_accounts_by_authorizers", body.clone()).await?;
+        if status == 200 {
+            return Ok(value);
+        }
+        anyhow::ensure!(
+            status == 503,
+            "expected 200 or 503 while seeding, got {status}: {value}"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "account query index did not become ready within 30s"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_follower_account_queries_live_and_across_savanna_handoff() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (mut cfg, blocks) = alcor_genesis_fixture(tmp.path(), ReplayBackendKind::Mdbx)?;
+    cfg.http_listen = Some("127.0.0.1:0".parse()?);
+    let prod_cfg = ProducerNodeConfig {
+        enable_account_queries: true,
+        ..Default::default()
+    };
+
+    // 1. Uninterrupted live legacy -> Savanna handoff (#1..=#100) with zero gaps or reseeds.
+    let node = NodeRuntime::start_with_producer_and_storage(
+        cfg.clone(),
+        prod_cfg.clone(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    let http_addr = node.http_local_addr().unwrap();
+    let base = format!("http://{http_addr}/v1/chain");
+    let client = reqwest::Client::new();
+
+    // Route is advertised in get_supported_apis.
+    let apis: serde_json::Value = client
+        .get(format!("http://{http_addr}/v1/node/get_supported_apis"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        apis["apis"].as_array().is_some_and(|list| list
+            .iter()
+            .any(|v| v == "/v1/chain/get_accounts_by_authorizers")),
+        "missing get_accounts_by_authorizers in {apis}"
+    );
+
+    // Wait for initial seed at genesis (#1).
+    let eosio_req = serde_json::json!({ "accounts": [{ "actor": "eosio" }], "limit": 50 });
+    let _ = wait_account_query_ready(&client, &base, eosio_req.clone()).await?;
+    let init_stats = node.account_query_index_stats().context("index stats")?;
+    assert!(init_stats.ready);
+    assert_eq!(init_stats.block, 1);
+    assert_eq!(init_stats.seeds_completed, 1);
+
+    // Follow live legacy DPoS blocks #2..=#82.
+    for block in &blocks[1..82] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert!(node.writer.savanna_head().is_none(), "still legacy DPoS");
+    let legacy_lib = node.committed_lib_block_num();
+    let legacy_stats = node.account_query_index_stats().context("legacy stats")?;
+    assert!(legacy_stats.ready);
+    assert_eq!(legacy_stats.block, u64::from(legacy_lib));
+    assert_eq!(
+        legacy_stats.seeds_completed, 1,
+        "legacy finalization must deliver contiguously with zero reseeds"
+    );
+    assert_eq!(legacy_stats.hook_buffer_drops, 0);
+
+    let (status, legacy_res) = post_chain_api(
+        &client,
+        &base,
+        "get_accounts_by_authorizers",
+        eosio_req.clone(),
+    )
+    .await?;
+    assert_eq!(status, 200, "{legacy_res}");
+    assert!(
+        legacy_res["accounts"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "expected eosio-authorized accounts after legacy blocks: {legacy_res}"
+    );
+
+    // Cross IF genesis (#83) and critical block (#84 -> live Savanna handoff!).
+    // `head_state().await` synchronizes with the writer thread completing the handoff into the
+    // Savanna command loop.
+    node.apply_raw_block(blocks[82].to_fc_bytes()?).await?;
+    node.apply_raw_block(blocks[83].to_fc_bytes()?).await?;
+    assert_eq!(node.head_state().await?.block_num, 84);
+    assert!(
+        node.writer.savanna_head().is_some(),
+        "must have handed off to Savanna at critical block #84"
+    );
+    let handoff_stats = node.account_query_index_stats().context("handoff stats")?;
+    assert!(handoff_stats.ready);
+    assert_eq!(
+        handoff_stats.block, 83,
+        "IF genesis #83 must be delivered contiguously at handoff"
+    );
+    assert_eq!(
+        handoff_stats.seeds_completed, 1,
+        "handoff must preserve live index without reseeding"
+    );
+    assert_eq!(handoff_stats.hook_buffer_drops, 0);
+
+    // Continue uninterrupted through #85..=#100 (first proper Savanna LIB advances through #84, #85..=#98).
+    for block in &blocks[84..100] {
+        node.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let final_head = node.head_state().await?;
+    assert_eq!(
+        (final_head.block_num, final_head.last_irreversible_block_num),
+        (100, 98)
+    );
+    let final_stats = node.account_query_index_stats().context("final stats")?;
+    assert!(final_stats.ready);
+    assert_eq!(final_stats.block, 98);
+    assert_eq!(
+        final_stats.seeds_completed, 1,
+        "uninterrupted Savanna LIB advancement across #83/#84/#85 must never gap or reseed"
+    );
+    assert_eq!(final_stats.hook_buffer_drops, 0);
+    let (status, post_res) = post_chain_api(
+        &client,
+        &base,
+        "get_accounts_by_authorizers",
+        eosio_req.clone(),
+    )
+    .await?;
+    assert_eq!(status, 200, "{post_res}");
+    assert_eq!(post_res, legacy_res);
+    node.shutdown();
+    node.wait_stopped().await?;
+
+    // 2. Restart mid-transition at #85 (committed_lib == 82, fork_db holds #83..=#85):
+    //    verifies handoff transition write sets survive restart and continue contiguously.
+    let mut restart_cfg = cfg;
+    restart_cfg.data_dir = tmp.path().join("mid-transition-restart");
+    let mid = NodeRuntime::start_with_producer_and_storage(
+        restart_cfg.clone(),
+        prod_cfg.clone(),
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    for block in &blocks[1..85] {
+        mid.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    assert_eq!(mid.head_state().await?.block_num, 85);
+    assert_eq!(mid.committed_lib_block_num(), 82);
+    mid.shutdown();
+    mid.wait_stopped().await?;
+
+    restart_cfg.genesis_json = None;
+    let resumed = NodeRuntime::start_with_producer_and_storage(
+        restart_cfg,
+        prod_cfg,
+        NodeStorageConfig::default(),
+    )
+    .await?;
+    let resumed_base = format!("http://{}/v1/chain", resumed.http_local_addr().unwrap());
+    let _ = wait_account_query_ready(&client, &resumed_base, eosio_req.clone()).await?;
+    let resumed_stats = resumed
+        .account_query_index_stats()
+        .context("resumed stats")?;
+    assert!(resumed_stats.ready);
+    assert_eq!(resumed_stats.block, 83);
+    assert_eq!(resumed_stats.seeds_completed, 1);
+
+    for block in &blocks[85..100] {
+        resumed.apply_raw_block(block.to_fc_bytes()?).await?;
+    }
+    let resumed_final = resumed
+        .account_query_index_stats()
+        .context("resumed final stats")?;
+    assert!(resumed_final.ready);
+    assert_eq!(resumed_final.block, 98);
+    assert_eq!(resumed_final.seeds_completed, 1);
+    assert_eq!(resumed_final.hook_buffer_drops, 0);
+    let (status, resumed_res) = post_chain_api(
+        &client,
+        &resumed_base,
+        "get_accounts_by_authorizers",
+        eosio_req,
+    )
+    .await?;
+    assert_eq!(status, 200, "{resumed_res}");
+    assert_eq!(resumed_res, post_res);
+
+    resumed.shutdown();
+    resumed.wait_stopped().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_follower_account_queries_live_newaccount_fork_rollback_and_mem_backend()
+-> Result<()> {
+    for backend in [ReplayBackendKind::Mdbx, ReplayBackendKind::Mem] {
+        let tmp = tempfile::tempdir()?;
+        let mut chain = OwnChain::new()?;
+        let node = chain
+            .start_node_with(tmp.path(), |cfg, prod, _| {
+                cfg.backend = backend;
+                prod.enable_account_queries = true;
+            })
+            .await?;
+        let base = format!("http://{}/v1/chain", node.http_local_addr().unwrap());
+        let client = reqwest::Client::new();
+
+        // Wait for initial seed at genesis (#1).
+        let genesis_key_str = antelope_crypto::format_ecdsa_public_key(&chain.key.public_key())?;
+        let init = wait_account_query_ready(
+            &client,
+            &base,
+            serde_json::json!({ "keys": [genesis_key_str] }),
+        )
+        .await?;
+        assert!(
+            init["accounts"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["account_name"] == "eosio")),
+            "{backend:?}: genesis eosio missing: {init}"
+        );
+
+        let compute_header = |trx: &PackedTransaction| {
+            let client = client.clone();
+            let base = base.clone();
+            let body_json = packed_json(trx);
+            async move {
+                let (st, body) = post_chain_api(
+                    &client,
+                    &base,
+                    "compute_transaction",
+                    serde_json::json!({ "transaction": body_json? }),
+                )
+                .await?;
+                anyhow::ensure!(st == 200, "compute_transaction failed ({st}): {body}");
+                let receipt = &body["processed"]["receipt"];
+                Ok::<antelope_primitives::TransactionReceiptHeader, anyhow::Error>(
+                    antelope_primitives::TransactionReceiptHeader {
+                        status: antelope_primitives::TransactionStatus::Executed,
+                        cpu_usage_us: u32::try_from(
+                            receipt["cpu_usage_us"].as_u64().context("cpu")?,
+                        )?,
+                        net_usage_words: antelope_primitives::VarUint32(u32::try_from(
+                            receipt["net_usage_words"].as_u64().context("net")?,
+                        )?),
+                    },
+                )
+            }
+        };
+
+        // 1. Live legacy block creating `dave` with a fresh key: invisible while reversible,
+        //    immediately visible once finalized by the next block.
+        let dave_key = antelope_crypto::PrivateKey::from_k1_bytes([31; 32])?;
+        let dave_pub = antelope_crypto::format_ecdsa_public_key(&dave_key.public_key())?;
+        let trx_dave = newaccount_trx(
+            chain.chain_id(),
+            &chain.spec.timing,
+            &chain.parent,
+            &dave_key,
+            &chain.key,
+            &["dave"],
+            300,
+        )?;
+        let hdr_dave = compute_header(&trx_dave).await?;
+        let b_dave = chain.block_with(1, &[(&trx_dave, hdr_dave)])?;
+        let bn_dave = b_dave.block_num();
+        node.apply_raw_block(b_dave.to_fc_bytes()?).await?;
+        assert_eq!(node.head_state().await?.block_num, bn_dave);
+        assert!(
+            node.committed_lib_block_num() < bn_dave,
+            "bn_dave must still be reversible"
+        );
+        let (st, before_lib) = post_chain_api(
+            &client,
+            &base,
+            "get_accounts_by_authorizers",
+            serde_json::json!({ "keys": [&dave_pub] }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{before_lib}");
+        assert_eq!(
+            before_lib["accounts"],
+            serde_json::json!([]),
+            "{backend:?}: reversible newaccount must not appear before LIB"
+        );
+
+        // Next block finalizes `bn_dave` -> `dave@active` and `dave@owner` appear immediately!
+        chain.advance(&[&node], 1).await?;
+        assert!(node.committed_lib_block_num() >= bn_dave);
+        let (st, after_lib) = post_chain_api(
+            &client,
+            &base,
+            "get_accounts_by_authorizers",
+            serde_json::json!({ "keys": [&dave_pub] }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{after_lib}");
+        let dave_perms: Vec<(&str, &str)> = after_lib["accounts"]
+            .as_array()
+            .context("accounts array")?
+            .iter()
+            .map(|r| {
+                (
+                    r["account_name"].as_str().unwrap(),
+                    r["permission_name"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(dave_perms, vec![("dave", "active"), ("dave", "owner")]);
+
+        // 2. Fork switch: losing block creates `erin`, winning branch replaces it with `frank`.
+        let mut alt = chain.fork()?;
+        let erin_key = antelope_crypto::PrivateKey::from_k1_bytes([32; 32])?;
+        let erin_pub = antelope_crypto::format_ecdsa_public_key(&erin_key.public_key())?;
+        let frank_key = antelope_crypto::PrivateKey::from_k1_bytes([33; 32])?;
+        let frank_pub = antelope_crypto::format_ecdsa_public_key(&frank_key.public_key())?;
+
+        let trx_erin = newaccount_trx(
+            chain.chain_id(),
+            &chain.spec.timing,
+            &chain.parent,
+            &erin_key,
+            &chain.key,
+            &["erin"],
+            300,
+        )?;
+        let hdr_erin = compute_header(&trx_erin).await?;
+        let trx_frank = newaccount_trx(
+            alt.chain_id(),
+            &alt.spec.timing,
+            &alt.parent,
+            &frank_key,
+            &alt.key,
+            &["frank"],
+            300,
+        )?;
+        let hdr_frank = compute_header(&trx_frank).await?;
+
+        let losing_blk = chain.block_with(1, &[(&trx_erin, hdr_erin)])?;
+        node.apply_raw_block(losing_blk.to_fc_bytes()?).await?;
+
+        // Winning fork is longer and advances LIB past the fork height.
+        let win_1 = alt.block_with(2, &[(&trx_frank, hdr_frank)])?;
+        let win_2 = alt.block()?;
+        let win_3 = alt.block()?;
+        for blk in [win_1, win_2, win_3] {
+            node.apply_raw_block(blk.to_fc_bytes()?).await?;
+        }
+
+        let (st, erin_res) = post_chain_api(
+            &client,
+            &base,
+            "get_accounts_by_authorizers",
+            serde_json::json!({ "keys": [&erin_pub] }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{erin_res}");
+        assert_eq!(
+            erin_res["accounts"],
+            serde_json::json!([]),
+            "{backend:?}: rolled-back fork account must never appear"
+        );
+
+        let (st, frank_res) = post_chain_api(
+            &client,
+            &base,
+            "get_accounts_by_authorizers",
+            serde_json::json!({ "keys": [&frank_pub] }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{frank_res}");
+        assert_eq!(frank_res["accounts"].as_array().unwrap().len(), 2);
+        let stats = node.account_query_index_stats().context("stats")?;
+        assert!(stats.ready);
+        assert_eq!(stats.seeds_completed, 1);
+        assert_eq!(stats.hook_buffer_drops, 0);
+
+        node.shutdown();
+        node.wait_stopped().await?;
+    }
     Ok(())
 }
 

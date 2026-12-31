@@ -18,12 +18,13 @@ use antelope_primitives::{
     ProducerAuthoritySchedule, SignedBlock, Transaction, WirePublicKey,
 };
 use antelope_state::{
-    ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS, DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES,
-    FinalizedBackend, StateError, StateStore,
+    BlockWriteSet, ChainState, DEFAULT_MAX_REVERSIBLE_BLOCKS,
+    DEFAULT_MAX_REVERSIBLE_RESIDENT_BYTES, FinalizedBackend, StateError, StateStore,
 };
 use anyhow::{Context, Result, ensure};
 
 use super::{BlockGate, LocalApplyError, UnlinkableBlockError};
+use crate::account_query_index::AccountQueryIndex;
 use crate::block_log::{BlockLog, ForkDbEntry, ForkDbStore};
 use crate::ship_server::{BlockPosition, ShipArchive, ShipBlockRecord};
 use crate::ship_store::ShipStorageFormat;
@@ -526,6 +527,22 @@ pub(super) struct LegacyFollower<B: FinalizedBackend> {
     collect_finality_trx_metas: bool,
     /// Pending-block tracking metadata for the currently open speculative pending block session.
     speculative_pending: antelope_chain::SpeculativePendingBlockState,
+    /// PRR-044: optional `get_accounts_by_authorizers` authorizer index fed from finalized legacy
+    /// blocks.
+    account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Cap on reversible blocks tracked for `account_query_index` before failing closed during a
+    /// finality stall (`0` = unbounded).
+    account_query_hook_cap: usize,
+    /// Head block at the last finality-stall drop (`None` once LIB reaches or passes it).
+    account_query_hook_dropped_at: Option<u32>,
+}
+
+/// Ownership handoff returned by [`LegacyFollower::into_savanna`].
+pub(super) struct LegacyFollowerHandoff<B: FinalizedBackend> {
+    pub(super) controller: SavannaChainController<B>,
+    pub(super) forks: ForkDbStore,
+    pub(super) transition_write_sets: Vec<BlockWriteSet>,
+    pub(super) account_query_hook_dropped_at: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -699,6 +716,9 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             keep_speculative_writes: false,
             collect_finality_trx_metas: false,
             speculative_pending: antelope_chain::SpeculativePendingBlockState::default(),
+            account_query_index: None,
+            account_query_hook_cap: 0,
+            account_query_hook_dropped_at: None,
         };
         let inserted = match log.as_deref() {
             Some(block_log) => follower.replay_log(block_log)?,
@@ -750,6 +770,10 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                         )?;
                     }
                 }
+                debug_assert!(
+                    follower.account_query_index.is_none(),
+                    "replay_log only runs during startup before attaching account_query_index"
+                );
                 follower
                     .state
                     .commit_irreversible_with_sync(commit_height, true)?;
@@ -880,10 +904,77 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.tip().is_ready_for_savanna()
     }
 
+    /// Attaches the optional PRR-044 `get_accounts_by_authorizers` index and its finality-stall
+    /// reversible buffer cap (`0` = unbounded), immediately bounding any reversible blocks left
+    /// over from startup replay.
+    pub(super) fn configure_account_query_index(
+        &mut self,
+        index: Option<Arc<AccountQueryIndex>>,
+        cap: usize,
+    ) {
+        self.account_query_index = index;
+        self.account_query_hook_cap = cap;
+        self.account_query_hook_dropped_at = None;
+        self.bound_account_query_hook_buffer();
+    }
+
+    #[cfg(test)]
+    pub(super) fn account_query_hook_dropped_at(&self) -> Option<u32> {
+        self.account_query_hook_dropped_at
+    }
+
+    /// PRR-044: matches Savanna's `bound_account_query_hook_buffer` fail-closed semantics during a
+    /// legacy finality stall. Once unfinalized blocks above the last drop exceed
+    /// `account_query_hook_cap`, marks the index invalidated through head (HTTP 503 until LIB
+    /// catches up and reseeds) so later finality recovery never replays an unbounded backlog.
+    fn bound_account_query_hook_buffer(&mut self) {
+        let Some(index) = self.account_query_index.as_ref() else {
+            return;
+        };
+        let head_block_num = self.head().block_num();
+        let lib_block_num = self.lib().0;
+        if self
+            .account_query_hook_dropped_at
+            .is_some_and(|at| lib_block_num >= at)
+        {
+            self.account_query_hook_dropped_at = None;
+        }
+        let floor = self
+            .account_query_hook_dropped_at
+            .map_or(lib_block_num, |at| at.max(lib_block_num));
+        let buffered = head_block_num.saturating_sub(floor) as usize;
+        if self.account_query_hook_cap > 0 && buffered > self.account_query_hook_cap {
+            index.invalidate_through(head_block_num);
+            index.record_hook_buffer_dropped();
+            if self.account_query_hook_dropped_at.is_none() {
+                tracing::warn!(
+                    head_block_num,
+                    lib_block_num,
+                    dropped_blocks = buffered,
+                    cap = self.account_query_hook_cap,
+                    "finality stalled: dropping the reversible write sets held for the account query index; get_accounts_by_authorizers answers 503 until LIB reaches this head block and a reseed from finalized state completes"
+                );
+            } else {
+                tracing::debug!(
+                    head_block_num,
+                    lib_block_num,
+                    dropped_blocks = buffered,
+                    "account query index: dropped the reversible write sets again"
+                );
+            }
+            self.account_query_hook_dropped_at = Some(head_block_num);
+            index.record_hook_buffer(0);
+        } else {
+            index.record_hook_buffer(buffered);
+        }
+    }
+
     pub(super) fn into_savanna(
         mut self,
         tier: ExecutionTier,
-    ) -> Result<(SavannaChainController<B>, ForkDbStore)> {
+        extract_transition_write_sets: bool,
+        permission_only_write_sets: bool,
+    ) -> Result<LegacyFollowerHandoff<B>> {
         ensure!(
             !self.failed,
             "legacy follower requires restart after storage failure"
@@ -902,6 +993,19 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 })?;
             }
         }
+        let account_query_hook_dropped_at = self.account_query_hook_dropped_at;
+        let transition_write_sets = if extract_transition_write_sets {
+            let min_block_exclusive = if permission_only_write_sets {
+                account_query_hook_dropped_at.unwrap_or(0)
+            } else {
+                0
+            };
+            self.state
+                .peek_reversible_write_sets_above(min_block_exclusive, permission_only_write_sets)
+                .context("extracting legacy-to-Savanna transition write sets")?
+        } else {
+            Vec::new()
+        };
         let handoff = self
             .path
             .pop_back()
@@ -935,7 +1039,12 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
             }
             self.fork_db.persist()?;
         }
-        Ok((controller, self.fork_db))
+        Ok(LegacyFollowerHandoff {
+            controller,
+            forks: self.fork_db,
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        })
     }
 
     pub(super) fn set_gate(&mut self, gate: Arc<BlockGate>) {
@@ -1003,6 +1112,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         if changed {
             self.refused.clear();
             self.finalize(before_commit)?;
+            self.bound_account_query_hook_buffer();
         }
         if !self.trim_side_branches(Some(id)) {
             // Only a losing block is ever refused here, and only for local capacity:
@@ -1083,6 +1193,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 self.finalize(before_commit)?;
                 self.fork_db.persist()?;
             }
+            self.bound_account_query_hook_buffer();
         }
         self.failed = false;
         Ok(changed)
@@ -1101,6 +1212,7 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
         self.abort_pending_speculative_block()?;
         self.failed = true;
         self.finalize(before_commit)?;
+        self.bound_account_query_hook_buffer();
         self.trim_side_branches(None);
         self.fork_db.persist()?;
         self.publish_ship_head()?;
@@ -1372,7 +1484,25 @@ impl<B: FinalizedBackend> LegacyFollower<B> {
                 )?;
             }
         }
-        self.state.commit_irreversible_with_sync(lib, true)?;
+        if let Some(index) = self.account_query_index.as_ref() {
+            let min_block_exclusive = self.account_query_hook_dropped_at.unwrap_or(0);
+            let write_sets = self.state.commit_irreversible_with_permission_write_sets(
+                lib,
+                true,
+                min_block_exclusive,
+            )?;
+            for ws in &write_sets {
+                index.on_irreversible_write_set(ws);
+            }
+            if self
+                .account_query_hook_dropped_at
+                .is_some_and(|at| lib >= at)
+            {
+                self.account_query_hook_dropped_at = None;
+            }
+        } else {
+            self.state.commit_irreversible_with_sync(lib, true)?;
+        }
         self.path.drain(..(lib - old) as usize);
         self.prune();
         Ok(())
@@ -3000,7 +3130,9 @@ mod tests {
             assert!(gate.is_known(&first) && gate.is_known(&critical));
             assert!(!gate.is_known(&proper));
             let pin = Arc::downgrade(follower.canonical(83).unwrap());
-            let (controller, forks) = follower.into_savanna(tier)?;
+            let LegacyFollowerHandoff {
+                controller, forks, ..
+            } = follower.into_savanna(tier, false, false)?;
             assert_eq!(controller.header_state().block_id(), critical);
             assert_eq!(controller.header_state().last_final_block_num(), 83);
             assert_eq!(controller.committed_lib_block_num(), 82);
@@ -4416,6 +4548,309 @@ mod tests {
             expected_digest,
             "gracefully flushed speculative follower must match quiet follower bit-for-bit"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_follower_account_query_index_applies_winning_fork_and_ignores_abandoned_fork()
+    -> Result<()> {
+        use crate::account_query_index::SeedInstall;
+        use antelope_chain::{AccountsByAuthorizersRequest, get_accounts_by_authorizers};
+
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let index = Arc::new(AccountQueryIndex::new());
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 4 }
+        );
+        follower.configure_account_query_index(Some(Arc::clone(&index)), 360);
+
+        let key_a = PrivateKey::from_k1_bytes([11; 32])?;
+        let key_b = PrivateKey::from_k1_bytes([12; 32])?;
+        let mut policy = SpeculativeTrxPolicy::default();
+
+        // Build two competing newaccount transactions anchored at block #4:
+        // `dave` (key_a) on the losing fork, `erin` (key_b) on the winning fork.
+        let act_a = newaccount_actions(&key_a, &["dave"])?.remove(0);
+        let trx_a = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &fixture.base.parent,
+            &fixture.base.key,
+            vec![act_a.clone()],
+            300,
+        )?;
+        let hdr_a = speculate(&mut follower, &mut policy, &trx_a)?
+            .receipt
+            .context("receipt a")?;
+
+        let act_b = newaccount_actions(&key_b, &["erin"])?.remove(0);
+        let trx_b = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &fixture.base.parent,
+            &fixture.base.key,
+            vec![act_b.clone()],
+            300,
+        )?;
+        let hdr_b = speculate(&mut follower, &mut policy, &trx_b)?
+            .receipt
+            .context("receipt b")?;
+
+        let mut losing = fixture.base.clone();
+        let mut winning = fixture.base.clone();
+        let round = losing.round;
+
+        // Losing branch (#5..=#11) creates `dave` in #5 but never advances LIB past #4.
+        let seq_a = losing.next_user_sequence();
+        let rec_a = receipt(
+            &act_a,
+            EOSIO_ACCOUNT,
+            seq_a,
+            seq_a,
+            &[(EOSIO_ACCOUNT, seq_a)],
+            0,
+        )?;
+        let losing_5 = losing.next_with(round, 0, &[(&trx_a, hdr_a)], &[rec_a])?;
+        assert!(reversible(&mut follower, &losing_5)?);
+        for k in 2..=7 {
+            assert!(reversible(&mut follower, &losing.next(k * round, 0)?)?);
+        }
+        assert_eq!(follower.lib().0, 4);
+        assert_eq!(index.stats().block, 4);
+        assert_eq!(index.stats().hook_buffered_blocks, 7);
+        let req_a = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_a.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        let req_b = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_b.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        assert!(
+            index.query(&req_a).unwrap().accounts.is_empty(),
+            "reversible permission writes must not appear in finalized index"
+        );
+
+        // Winning branch (#5..=#10) creates `erin` in #5 and advances LIB to #5 on #10,
+        // switching away from the longer stalled branch.
+        let seq_b = winning.next_user_sequence();
+        let rec_b = receipt(
+            &act_b,
+            EOSIO_ACCOUNT,
+            seq_b,
+            seq_b,
+            &[(EOSIO_ACCOUNT, seq_b)],
+            0,
+        )?;
+        let winning_5 = winning.next_with(round + 1, 1, &[(&trx_b, hdr_b)], &[rec_b])?;
+        assert!(!reversible(&mut follower, &winning_5)?);
+        for (k, confirmed) in [(2, 2), (3, 3), (4, 2), (5, 2)] {
+            assert!(!reversible(
+                &mut follower,
+                &winning.next(k * round + 1, confirmed)?
+            )?);
+        }
+        let winning_10 = winning.next(6 * round + 1, 2)?;
+        assert!(fixture.push_final(&mut follower, &winning_10)?);
+        assert_eq!(follower.lib(), (5, winning_5.block_id()?));
+
+        let stats = index.stats();
+        assert!(stats.ready);
+        assert_eq!(stats.block, 5);
+        assert_eq!(stats.seeds_completed, 1);
+        assert_eq!(stats.hook_buffer_drops, 0);
+        assert_eq!(stats.hook_buffered_blocks, 5);
+
+        assert!(
+            index.query(&req_a).unwrap().accounts.is_empty(),
+            "abandoned fork permission writes must never leak into account query index"
+        );
+        let erin_rows = index.query(&req_b).unwrap();
+        let erin_perms: Vec<(Name, Name)> = erin_rows
+            .accounts
+            .iter()
+            .map(|e| (e.account_name, e.permission_name))
+            .collect();
+        assert_eq!(
+            erin_perms,
+            vec![
+                (name("erin"), name("active")),
+                (name("erin"), name("owner"))
+            ]
+        );
+        let finalized_state =
+            ChainState::with_backend(Arc::clone(&fixture.backend), ReversibleLimits::default());
+        assert_eq!(
+            erin_rows,
+            get_accounts_by_authorizers(&finalized_state, &req_b)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_follower_account_query_index_finality_stall_fails_closed_and_reseeds() -> Result<()> {
+        use crate::account_query_index::{AccountQueryUnavailable, SeedInstall};
+        use antelope_chain::AccountsByAuthorizersRequest;
+
+        let mut fixture = Fixture::new()?;
+        let mut follower = fixture.open()?;
+        let index = Arc::new(AccountQueryIndex::new());
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 4 }
+        );
+        // Cap of 5 matches the 3-producer LIB lag so a single extra stalled block triggers one
+        // drop at #10, and recovery through LIB #10 completes without a second drop.
+        follower.configure_account_query_index(Some(Arc::clone(&index)), 5);
+
+        let key_dave = PrivateKey::from_k1_bytes([21; 32])?;
+        let key_erin = PrivateKey::from_k1_bytes([22; 32])?;
+        let mut policy = SpeculativeTrxPolicy::default();
+        let mut branch = fixture.base.clone();
+        let round = branch.round;
+
+        let req_dave = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_dave.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+        let req_erin = AccountsByAuthorizersRequest {
+            accounts: Vec::new(),
+            keys: vec![key_erin.public_key()],
+            limit: 10,
+            lower_bound: None,
+        };
+
+        // #5 (unconfirmed): buffered = 1 <= 5
+        assert!(reversible(&mut follower, &branch.next(round, 0)?)?);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 1);
+
+        // #6: creates `dave`, buffered = 2 <= 5 (still reversible, not visible yet)
+        let act_dave = newaccount_actions(&key_dave, &["dave"])?.remove(0);
+        let trx_dave = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &branch.parent,
+            &branch.key,
+            vec![act_dave.clone()],
+            300,
+        )?;
+        let hdr_dave = speculate(&mut follower, &mut policy, &trx_dave)?
+            .receipt
+            .context("dave receipt")?;
+        let seq_dave = branch.next_user_sequence();
+        let rec_dave = receipt(
+            &act_dave,
+            EOSIO_ACCOUNT,
+            seq_dave,
+            seq_dave,
+            &[(EOSIO_ACCOUNT, seq_dave)],
+            0,
+        )?;
+        let b6 = branch.next_with(2 * round, 0, &[(&trx_dave, hdr_dave)], &[rec_dave])?;
+        assert!(reversible(&mut follower, &b6)?);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 2);
+        assert!(index.query(&req_dave).unwrap().accounts.is_empty());
+
+        // #7..=#9: buffered grows 3, 4, 5 (all <= cap 5, stays Ready).
+        for (k, confirmed, expected_buf) in [(3, 0, 3u64), (4, 1, 4), (5, 2, 5)] {
+            assert!(reversible(
+                &mut follower,
+                &branch.next(k * round, confirmed)?
+            )?);
+            assert!(index.is_ready());
+            assert_eq!(index.stats().hook_buffered_blocks, expected_buf);
+        }
+
+        // #10: buffered = 6 > cap(5) -> fails closed (503) and records hook buffer drop!
+        assert!(reversible(&mut follower, &branch.next(6 * round, 2)?)?);
+        assert!(!index.is_ready());
+        assert_eq!(index.query(&req_dave), Err(AccountQueryUnavailable));
+        assert_eq!(index.stats().hook_buffer_drops, 1);
+        assert_eq!(index.stats().hook_buffered_blocks, 0);
+        assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+
+        // #11: creates `erin` above the drop height (#10); LIB is still #4 (5-block lag behind #7).
+        let act_erin = newaccount_actions(&key_erin, &["erin"])?.remove(0);
+        let trx_erin = signed_trx(
+            fixture.spec.network.chain_id,
+            &fixture.spec.timing,
+            &branch.parent,
+            &branch.key,
+            vec![act_erin.clone()],
+            300,
+        )?;
+        let hdr_erin = speculate(&mut follower, &mut policy, &trx_erin)?
+            .receipt
+            .context("erin receipt")?;
+        let seq_erin = branch.next_user_sequence();
+        let rec_erin = receipt(
+            &act_erin,
+            EOSIO_ACCOUNT,
+            seq_erin,
+            seq_erin,
+            &[(EOSIO_ACCOUNT, seq_erin)],
+            0,
+        )?;
+        let b11 = branch.next_with(7 * round, 2, &[(&trx_erin, hdr_erin)], &[rec_erin])?;
+        assert!(reversible(&mut follower, &b11)?);
+        assert_eq!(follower.lib().0, 4);
+        assert!(!index.is_ready());
+        assert_eq!(index.stats().hook_buffered_blocks, 1);
+        assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+
+        // #12..=#14 advance LIB to #7, #8, #9 (all < 10): index MUST stay fail-closed (503)
+        // and reject seeds whose watermark is below dropped head #10.
+        for (k, expected_lib) in [(8, 7u32), (9, 8), (10, 9)] {
+            let blk = branch.next(k * round, 2)?;
+            assert!(fixture.push_final(&mut follower, &blk)?);
+            assert_eq!(follower.lib().0, expected_lib);
+            assert_eq!(follower.account_query_hook_dropped_at(), Some(10));
+            assert_eq!(
+                index.seed_once(fixture.backend.as_ref())?,
+                SeedInstall::WatermarkTooOld {
+                    watermark: expected_lib,
+                    required: 10,
+                }
+            );
+            assert!(!index.is_ready());
+        }
+
+        // #15 advances LIB to #10: clears drop watermark and allows reseed covering #6 (`dave`).
+        let b15 = branch.next(11 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &b15)?);
+        assert_eq!(follower.lib().0, 10);
+        assert_eq!(follower.account_query_hook_dropped_at(), None);
+        assert_eq!(index.stats().hook_buffer_drops, 1);
+        assert_eq!(
+            index.seed_once(fixture.backend.as_ref())?,
+            SeedInstall::Installed { block: 10 }
+        );
+        assert!(index.is_ready());
+        assert_eq!(index.stats().seeds_completed, 2);
+        assert_eq!(index.query(&req_dave).unwrap().accounts.len(), 2);
+        assert!(
+            index.query(&req_erin).unwrap().accounts.is_empty(),
+            "#11 is still reversible"
+        );
+
+        // #16 advances LIB to #11: delivered contiguously with no extra reseed (`erin` visible).
+        let b16 = branch.next(12 * round, 2)?;
+        assert!(fixture.push_final(&mut follower, &b16)?);
+        assert_eq!(follower.lib().0, 11);
+        assert!(index.is_ready());
+        assert_eq!(index.stats().block, 11);
+        assert_eq!(index.stats().seeds_completed, 2);
+        assert_eq!(index.query(&req_erin).unwrap().accounts.len(), 2);
         Ok(())
     }
 }

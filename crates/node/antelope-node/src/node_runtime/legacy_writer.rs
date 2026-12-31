@@ -1,9 +1,21 @@
 //! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
 use super::legacy_follower::{
-    BranchSwitch, JoinedBlock, LegacyFollower, LegacyShipConfig, LegacyShipRecorder,
+    BranchSwitch, JoinedBlock, LegacyFollower, LegacyFollowerHandoff, LegacyShipConfig,
+    LegacyShipRecorder,
 };
 use super::*;
+
+/// Ownership handoff returned by [`LegacyWriter::handoff`].
+pub(super) struct LegacyWriterHandoff<B: FinalizedBackend> {
+    pub(super) controller: SavannaChainController<B>,
+    pub(super) forks: ForkDbStore,
+    pub(super) prepared_ship: PreparedShip,
+    pub(super) mempool: PendingTrxPool,
+    pub(super) subjective_billing: antelope_chain::SubjectiveBillingEngine,
+    pub(super) transition_write_sets: Vec<antelope_state::BlockWriteSet>,
+    pub(super) account_query_hook_dropped_at: Option<u32>,
+}
 
 pub(super) struct LegacyWriter<B: FinalizedBackend> {
     follower: LegacyFollower<B>,
@@ -546,6 +558,24 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.abi_serializer_max_time_ms = abi_serializer_max_time_ms;
     }
 
+    /// Configures the optional PRR-044 `get_accounts_by_authorizers` index and its finality-stall
+    /// reversible buffer cap (`0` = unbounded) on the legacy follower.
+    pub(super) fn configure_account_query_index(
+        &mut self,
+        index: Option<Arc<AccountQueryIndex>>,
+        cap: usize,
+    ) {
+        self.follower.configure_account_query_index(index, cap);
+    }
+
+    /// Configured in-memory reversible block cap of the underlying [`ChainState`].
+    pub(super) fn reversible_max_in_memory_blocks(&self) -> u32 {
+        self.follower
+            .state()
+            .reversible_limits()
+            .max_in_memory_blocks
+    }
+
     /// Transfers ownership of the [`crate::trx_retry::TrxRetryDb`] to the Savanna writer upon
     /// activation handoff so tracked retry transactions survive the consensus switch.
     pub(super) fn take_trx_retry(&mut self) -> crate::trx_retry::TrxRetryDb {
@@ -915,26 +945,36 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.rebuild_pass_budget_override
     }
 
-    /// Hands over to the Savanna writer. The transaction pool and the subjective billing
-    /// ledger go with the state: a transaction accepted before the switch stays a known
-    /// duplicate after it, and its accounts keep what they were billed.
-    #[allow(clippy::type_complexity)]
+    /// Hands over to the Savanna writer. The transaction pool, subjective billing ledger, and
+    /// any transition write sets (above the last legacy checkpoint up to the critical block) go
+    /// with the state: a transaction accepted before the switch stays a known duplicate after it,
+    /// its accounts keep what they were billed, and the account query index / commitment hook
+    /// continues across the transition with zero gap or duplicate.
     pub(super) fn handoff(
         self,
         tier: ExecutionTier,
-    ) -> Result<(
-        SavannaChainController<B>,
-        ForkDbStore,
-        PreparedShip,
-        (PendingTrxPool, antelope_chain::SubjectiveBillingEngine),
-    )> {
-        let (controller, forks) = self.follower.into_savanna(tier)?;
-        Ok((
+        extract_transition_write_sets: bool,
+        permission_only_write_sets: bool,
+    ) -> Result<LegacyWriterHandoff<B>> {
+        let LegacyFollowerHandoff {
             controller,
             forks,
-            self.prepared_ship,
-            (self.mempool, self.trx_policy.into_subjective_billing()),
-        ))
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        } = self.follower.into_savanna(
+            tier,
+            extract_transition_write_sets,
+            permission_only_write_sets,
+        )?;
+        Ok(LegacyWriterHandoff {
+            controller,
+            forks,
+            prepared_ship: self.prepared_ship,
+            mempool: self.mempool,
+            subjective_billing: self.trx_policy.into_subjective_billing(),
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        })
     }
 
     fn verify_hybrid_cutoffs(&mut self) -> Result<()> {
