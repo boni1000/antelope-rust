@@ -174,6 +174,10 @@ pub struct HttpApiConfig {
     /// Disabled by default: the route is then an unknown endpoint (`404`) and is not listed in
     /// `/v1/node/get_supported_apis` (PRR-044).
     pub enable_account_queries: bool,
+    /// Serves `POST /v1/chain/get_transaction_status` (Spring
+    /// `transaction-finality-status-max-storage-size-gb > 0`). Disabled by default: the route is
+    /// then an unknown endpoint (`404`) and is not listed in `/v1/node/get_supported_apis`.
+    pub transaction_finality_status_enabled: bool,
     /// Executes `POST /v1/chain/send_read_only_transaction` (Spring `read-only-threads > 0`).
     /// When `false` the route stays listed and fails with `unsupported_feature` (`3100008`,
     /// PRR-012). Enabled by default, as on a Spring API node.
@@ -248,6 +252,7 @@ impl HttpApiConfig {
             allow_remote_producer_api: false,
             producer_api_token: None,
             enable_account_queries: false,
+            transaction_finality_status_enabled: false,
             read_only_trx_enabled: true,
             abi_serializer_max_time_ms: Some(DEFAULT_ABI_SERIALIZER_MAX_TIME_MS),
             max_response_time: http_max_response_time(DEFAULT_HTTP_MAX_RESPONSE_TIME_MS),
@@ -357,6 +362,10 @@ impl fmt::Debug for HttpApiConfig {
                 &self.producer_api_token.as_ref().map(|_| "<redacted>"),
             )
             .field("enable_account_queries", &self.enable_account_queries)
+            .field(
+                "transaction_finality_status_enabled",
+                &self.transaction_finality_status_enabled,
+            )
             .field("read_only_trx_enabled", &self.read_only_trx_enabled)
             .field(
                 "abi_serializer_max_time_ms",
@@ -2034,6 +2043,19 @@ pub trait ChainApiService: Send + Sync + 'static {
         _req: &AccountsByAuthorizersRequest,
     ) -> Result<AccountsByAuthorizersResult, ApiError> {
         Ok(AccountsByAuthorizersResult::default())
+    }
+
+    /// Queries tracked transaction finality status for `POST /v1/chain/get_transaction_status`.
+    ///
+    /// Default implementation returns `unsupported_feature` (`3100008`), matching a node with
+    /// `transaction_finality_status_max_storage_size_gb = 0`.
+    fn get_transaction_status(
+        &self,
+        _tx_id: Checksum256,
+    ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError> {
+        Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+            crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE.to_owned(),
+        )))
     }
 
     /// Executes `packed_trx` (`read_only == true` for `/v1/chain/send_read_only_transaction`,
@@ -4185,6 +4207,7 @@ fn dispatch_core_chain_route_outcome(
         CoreRouteGate::Always => false,
         CoreRouteGate::LightStream => !service.supports_light_stream(),
         CoreRouteGate::AccountQueries => !config.enable_account_queries,
+        CoreRouteGate::TransactionFinalityStatus => !config.transaction_finality_status_enabled,
     };
     if gated_off {
         return Err(ApiError::NotFound(format!("unknown API route '{path}'")));
@@ -4239,6 +4262,7 @@ fn dispatch_core_chain_route_outcome(
         CoreChainRoute::GetTransactionId => {
             handle_get_transaction_id(config, service, body, cancel)
         }
+        CoreChainRoute::GetTransactionStatus => handle_get_transaction_status(service, body),
         CoreChainRoute::GetRawCodeAndAbi => handle_get_raw_code_and_abi(service, body),
         CoreChainRoute::AbiJsonToBin => handle_abi_json_to_bin(config, service, body, cancel),
         CoreChainRoute::AbiBinToJson => handle_abi_bin_to_json(config, service, body, cancel),
@@ -4583,6 +4607,13 @@ fn handle_get_supported_apis(
             .binary_search(&ACCOUNT_QUERIES_API)
             .unwrap_or_else(|pos| pos);
         apis.insert(pos, ACCOUNT_QUERIES_API);
+    }
+    if config.transaction_finality_status_enabled {
+        const TRX_STATUS_API: &str = "/v1/chain/get_transaction_status";
+        let pos = apis
+            .binary_search(&TRX_STATUS_API)
+            .unwrap_or_else(|pos| pos);
+        apis.insert(pos, TRX_STATUS_API);
     }
     if config.enable_admin_snapshot_api {
         apis.push("/v1/producer/create_snapshot");
@@ -6379,6 +6410,39 @@ fn handle_get_transaction_id(
         .id()
         .map_err(|e| ApiError::Internal(format!("compute transaction id failed: {e}")))?;
     Ok((200, json!(id.to_string())))
+}
+
+fn invalid_transaction_id_error() -> ApiError {
+    ApiError::Spring(SpringRpcError::InvalidHttpRequest {
+        http_code: 400,
+        detail: "Invalid transaction id".into(),
+    })
+}
+
+/// `/v1/chain/get_transaction_status` (Spring `chain_api_plugin` + `chain_plugin.cpp`):
+/// strict Spring `parse_params<get_transaction_status_params>` validation followed by
+/// off-writer status lookup on `service.get_transaction_status(tx_id)`.
+fn handle_get_transaction_status(
+    service: &dyn ChainApiService,
+    body: &[u8],
+) -> Result<(u16, Value), ApiError> {
+    require_params_body(body)?;
+    let val: Value = serde_json::from_slice(body).map_err(|_| invalid_transaction_id_error())?;
+    let obj = val.as_object().ok_or_else(invalid_transaction_id_error)?;
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_transaction_id_error)?;
+    if raw_id.len() != 64 || !raw_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_transaction_id_error());
+    }
+    let tx_id = Checksum256::from_str(raw_id).map_err(|_| invalid_transaction_id_error())?;
+    if tx_id.is_zero() {
+        return Err(invalid_transaction_id_error());
+    }
+    let resp = service.get_transaction_status(tx_id)?;
+    let json_val = serde_json::to_value(resp).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok((200, json_val))
 }
 
 /// `/v1/chain/compute_transaction` (Spring `read_only::compute_transaction`): the same
@@ -10093,6 +10157,240 @@ mod tests {
                 .all(|w| w[0] < w[1]),
             "the registry's base supported API listing must stay strictly sorted"
         );
+    }
+
+    #[test]
+    fn get_transaction_status_gating_strict_params_and_schema() {
+        const ROUTE: &str = "/v1/chain/get_transaction_status";
+        let svc = MockChainService::new();
+        let valid_id = "1111111111111111111111111111111111111111111111111111111111111111";
+        let valid_body = format!(r#"{{"id":"{valid_id}"}}"#);
+
+        // 1. Default disabled: 404 invalid_http_request (3200006) and omitted from supported APIs.
+        let cfg = HttpApiConfig::new("127.0.0.1:0".parse().unwrap());
+        assert!(!cfg.transaction_finality_status_enabled);
+        let (status, bytes) =
+            dispatch_http_request(&cfg, &svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(status, 404, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.code, 3_200_006);
+        assert_eq!(err.error.name, "invalid_http_request");
+        assert!(!supported_apis(&cfg).iter().any(|api| api == ROUTE));
+
+        // 2. Enabled: advertised in exact sorted order among /v1/chain/* routes.
+        let mut enabled = cfg.clone();
+        enabled.transaction_finality_status_enabled = true;
+        let apis = supported_apis(&enabled);
+        assert!(apis.iter().any(|api| api == ROUTE));
+        let chain_apis: Vec<&String> = apis
+            .iter()
+            .filter(|api| api.starts_with("/v1/chain/"))
+            .collect();
+        let mut sorted = chain_apis.clone();
+        sorted.sort();
+        assert_eq!(chain_apis, sorted);
+
+        // GET is rejected with 405 Method Not Allowed.
+        let (status, bytes) = dispatch_http_request(&enabled, &svc, "GET", ROUTE, b"");
+        assert_eq!(status, 405, "{}", String::from_utf8_lossy(&bytes));
+
+        // 3. Empty body and `{}` -> 400 invalid_http_request (3200006) "A Request body is required".
+        for empty in [&b""[..], b"   ", b"{}", b"{ \t }"] {
+            let (status, bytes) = dispatch_http_request(&enabled, &svc, "POST", ROUTE, empty);
+            assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.code, 3_200_006);
+            assert_eq!(err.error.name, "invalid_http_request");
+            assert_eq!(err.error.details[0].message, "A Request body is required");
+        }
+
+        // 4. Malformed JSON, non-object, missing/non-string/non-64-hex, or all-zero id ->
+        //    400 invalid_http_request (3200006) "Invalid transaction id".
+        let zero_id = "0000000000000000000000000000000000000000000000000000000000000000";
+        let short_id = "111111111111111111111111111111111111111111111111111111111111111";
+        let non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+        for bad in [
+            "{not json".to_owned(),
+            "[]".to_owned(),
+            "123".to_owned(),
+            r#"{"other":"x"}"#.to_owned(),
+            r#"{"id":123}"#.to_owned(),
+            r#"{"id":null}"#.to_owned(),
+            r#"{"id":""}"#.to_owned(),
+            format!(r#"{{"id":"{short_id}"}}"#),
+            format!(r#"{{"id":"{non_hex}"}}"#),
+            format!(r#"{{"id":"{zero_id}"}}"#),
+        ] {
+            let (status, bytes) =
+                dispatch_http_request(&enabled, &svc, "POST", ROUTE, bad.as_bytes());
+            assert_eq!(status, 400, "{bad}: {}", String::from_utf8_lossy(&bytes));
+            let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.code, 3_200_006, "{bad}");
+            assert_eq!(err.error.name, "invalid_http_request", "{bad}");
+            assert_eq!(
+                err.error.details[0].message, "Invalid transaction id",
+                "{bad}"
+            );
+        }
+
+        // 5. Default ChainApiService trait impl returns 500 unsupported_feature (3100008).
+        let (status, bytes) =
+            dispatch_http_request(&enabled, &svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(status, 500, "{}", String::from_utf8_lossy(&bytes));
+        let err: SpringErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.code, 3_100_008);
+        assert_eq!(err.error.name, "unsupported_feature");
+        assert_eq!(
+            err.error.details[0].message,
+            crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE
+        );
+
+        // 6. Backed by TrxFinalityStatusTracker: returns 200 with exact Spring JSON schema.
+        struct StatusService {
+            inner: MockChainService,
+            tracker: Arc<crate::trx_finality_status::TrxFinalityStatusTracker>,
+        }
+        impl ChainApiService for StatusService {
+            fn timing_spec(&self) -> TimingSpec {
+                self.inner.timing_spec()
+            }
+            fn get_info(&self) -> Result<ChainInfoSnapshot, ApiError> {
+                self.inner.get_info()
+            }
+            fn get_signed_block(&self, lookup: BlockLookup) -> Result<SignedBlock, ApiError> {
+                self.inner.get_signed_block(lookup)
+            }
+            fn get_account(&self, account: Name) -> Result<AccountQueryInfo, ApiError> {
+                self.inner.get_account(account)
+            }
+            fn get_abi_bytes(&self, account: Name) -> Result<Vec<u8>, ApiError> {
+                self.inner.get_abi_bytes(account)
+            }
+            fn get_code_hash(&self, account: Name) -> Result<Checksum256, ApiError> {
+                self.inner.get_code_hash(account)
+            }
+            fn get_raw_code_and_abi(&self, account: Name) -> Result<RawCodeAndAbi, ApiError> {
+                self.inner.get_raw_code_and_abi(account)
+            }
+            fn get_table_rows_raw(
+                &self,
+                req: &TableRowsRequest,
+            ) -> Result<TableRowsRawResult, ApiError> {
+                self.inner.get_table_rows_raw(req)
+            }
+            fn get_currency_balance(
+                &self,
+                code: Name,
+                account: Name,
+                symbol_filter: Option<&str>,
+            ) -> Result<Vec<Asset>, ApiError> {
+                self.inner
+                    .get_currency_balance(code, account, symbol_filter)
+            }
+            fn get_currency_stats(
+                &self,
+                code: Name,
+                symbol: &str,
+            ) -> Result<BTreeMap<String, CurrencyStats>, ApiError> {
+                self.inner.get_currency_stats(code, symbol)
+            }
+            fn get_producers_raw(
+                &self,
+                req: &ProducersQueryRequest,
+            ) -> Result<ProducersQueryResult, ApiError> {
+                self.inner.get_producers_raw(req)
+            }
+            fn get_required_keys(
+                &self,
+                trx: &Transaction,
+                available_keys: &[WirePublicKey],
+            ) -> Result<Vec<WirePublicKey>, ApiError> {
+                self.inner.get_required_keys(trx, available_keys)
+            }
+            fn push_transaction(
+                &self,
+                packed_trx: &PackedTransaction,
+                read_only: bool,
+            ) -> Result<TransactionTrace, ApiError> {
+                self.inner.push_transaction(packed_trx, read_only)
+            }
+            fn get_transaction_status(
+                &self,
+                tx_id: Checksum256,
+            ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError>
+            {
+                Ok(self.tracker.get_transaction_status(tx_id))
+            }
+        }
+
+        let t0 = 1_700_000_000_000_000i64;
+        let tracker = Arc::new(
+            crate::trx_finality_status::TrxFinalityStatusTracker::with_max_storage_bytes(
+                crate::trx_finality_status::ESTIMATED_ENTRY_BYTES * 16,
+                Duration::from_secs(180),
+                Duration::from_secs(180),
+                Arc::new(move || t0),
+            ),
+        );
+        let mut head_bytes = [0xAA; 32];
+        head_bytes[..4].copy_from_slice(&42u32.to_be_bytes());
+        let head_id = Checksum256(head_bytes);
+        let mut irr_bytes = [0xBB; 32];
+        irr_bytes[..4].copy_from_slice(&40u32.to_be_bytes());
+        let irr_id = Checksum256(irr_bytes);
+        tracker.seed_chain_state(head_id, t0, irr_id, t0 - 1_000_000);
+
+        let tx_id = Checksum256::from_str(valid_id).unwrap();
+        let status_svc = StatusService {
+            inner: MockChainService::new(),
+            tracker: Arc::clone(&tracker),
+        };
+
+        // UNKNOWN omits optional fields.
+        let (st, bytes) =
+            dispatch_http_request(&enabled, &status_svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&bytes));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["state"], "UNKNOWN");
+        assert!(val.get("block_number").is_none());
+        assert!(val.get("block_id").is_none());
+        assert!(val.get("block_timestamp").is_none());
+        assert!(val.get("expiration").is_none());
+        assert_eq!(val["head_number"], 42);
+        assert_eq!(val["head_id"], head_id.to_string());
+        assert_eq!(val["head_timestamp"], format_time_point_us(t0));
+        assert_eq!(val["irreversible_number"], 40);
+        assert_eq!(val["irreversible_id"], irr_id.to_string());
+        assert_eq!(
+            val["irreversible_timestamp"],
+            format_time_point_us(t0 - 1_000_000)
+        );
+        assert_eq!(
+            val["earliest_tracked_block_id"],
+            Checksum256::ZERO.to_string()
+        );
+        assert_eq!(val["earliest_tracked_block_number"], 0);
+
+        // IN_BLOCK includes all 4 optional fields and updates earliest_tracked_block_*.
+        tracker.on_applied_transaction(
+            tx_id,
+            t0 + 60_000_000,
+            Some((head_id, t0)),
+            true,
+            false,
+            false,
+        );
+        let (st, bytes) =
+            dispatch_http_request(&enabled, &status_svc, "POST", ROUTE, valid_body.as_bytes());
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&bytes));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["state"], "IN_BLOCK");
+        assert_eq!(val["block_number"], 42);
+        assert_eq!(val["block_id"], head_id.to_string());
+        assert_eq!(val["block_timestamp"], format_time_point_us(t0));
+        assert_eq!(val["expiration"], format_time_point_us(t0 + 60_000_000));
+        assert_eq!(val["earliest_tracked_block_id"], head_id.to_string());
+        assert_eq!(val["earliest_tracked_block_number"], 42);
     }
 
     fn post_json(svc: &MockChainService, route: &str, body: &Value) -> (u16, Value) {

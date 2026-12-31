@@ -3463,6 +3463,9 @@ struct RuntimeChainApiService {
     /// Authorizer index behind `get_accounts_by_authorizers` (`None` unless
     /// `enable_account_queries`, PRR-044).
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    /// Thread-safe Spring `get_transaction_status` tracker served directly off the chain writer
+    /// (`None` unless `transaction_finality_status_max_storage_size_gb > 0`).
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     /// Finalized read view serving chain reads off the writer when `[http] read_mode =
     /// "irreversible"` (`None` in the default `head` mode, PRR-045 phase 2).
     read_view: Option<Arc<FinalizedReadView>>,
@@ -4218,6 +4221,20 @@ impl ChainApiService for RuntimeChainApiService {
         req: &AccountsByAuthorizersRequest,
     ) -> Result<AccountsByAuthorizersResult, ApiError> {
         account_queries_from_index(self.account_query_index.as_deref(), req)
+    }
+
+    /// Answered directly off the chain writer from the shared `RwLock`-backed
+    /// [`crate::trx_finality_status::TrxFinalityStatusTracker`].
+    fn get_transaction_status(
+        &self,
+        tx_id: Checksum256,
+    ) -> Result<crate::trx_finality_status::TransactionStatusResponse, ApiError> {
+        let Some(tracker) = &self.trx_finality_status else {
+            return Err(ApiError::Spring(SpringRpcError::UnsupportedFeature(
+                crate::trx_finality_status::TRX_FINALITY_STATUS_DISABLED_MESSAGE.to_owned(),
+            )));
+        };
+        Ok(tracker.get_transaction_status(tx_id))
     }
 
     fn push_transaction(
@@ -7350,6 +7367,10 @@ impl NodeRuntime {
             .trx_retry
             .validate_runtime(!producer_cfg.producer_names.is_empty(), http_read_mode)
             .map_err(|e| anyhow!("[http] {e}"))?;
+        producer_cfg
+            .trx_finality_status
+            .validate_runtime()
+            .map_err(|e| anyhow!("[http] {e}"))?;
         let default_snapshot_dir = config
             .snapshot_dir
             .clone()
@@ -7957,6 +7978,15 @@ impl NodeRuntime {
         let account_query_index = (enable_account_queries && config.http_listen.is_some())
             .then(|| Arc::new(AccountQueryIndex::new()));
         let writer_account_query_index = account_query_index.clone();
+        let trx_finality_status = producer_cfg.trx_finality_status.is_enabled().then(|| {
+            Arc::new(
+                crate::trx_finality_status::TrxFinalityStatusTracker::with_clock(
+                    producer_cfg.trx_finality_status,
+                    Arc::clone(&producer_cfg.wall_clock),
+                ),
+            )
+        });
+        let writer_trx_finality_status = trx_finality_status.clone();
         let writer_ha_gate = ha_gate.clone();
         let critical_failure = CriticalFailureSlot::new();
         let writer_critical_failure = Arc::clone(&critical_failure);
@@ -8001,6 +8031,7 @@ impl NodeRuntime {
                             writer_latest_commitment,
                             writer_commitment_blocks,
                             writer_account_query_index,
+                            writer_trx_finality_status,
                             drain_trigger_tx,
                             writer_ha_gate,
                             ha_safety_store,
@@ -8740,6 +8771,8 @@ impl NodeRuntime {
             http_cfg.allow_remote_producer_api = producer_cfg.allow_remote_producer_api;
             http_cfg.producer_api_token = producer_cfg.producer_api_token.clone();
             http_cfg.enable_account_queries = enable_account_queries;
+            http_cfg.transaction_finality_status_enabled =
+                producer_cfg.trx_finality_status.is_enabled();
             http_cfg.abi_serializer_max_time_ms = Some(abi_serializer_max_time_ms);
             http_cfg.read_only_trx_enabled = read_only_trx.enabled();
             http_cfg.max_response_time = http_max_response_time;
@@ -8800,6 +8833,7 @@ impl NodeRuntime {
                 max_scanned_rows: http_max_scanned_rows,
                 scan_time_limit: http_max_response_time,
                 account_query_index: account_query_index.clone(),
+                trx_finality_status: trx_finality_status.clone(),
                 read_view,
             });
             let http = if config.http_listen.is_some() {
@@ -9349,6 +9383,7 @@ fn run_writer_thread(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -9394,6 +9429,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9439,6 +9475,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9482,6 +9519,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9527,6 +9565,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9570,6 +9609,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -9615,6 +9655,7 @@ fn run_writer_thread(
                 latest_commitment,
                 commitment_blocks_committed,
                 account_query_index,
+                trx_finality_status,
                 drain_trigger_tx,
                 ha_gate,
                 ha_safety_store,
@@ -10440,6 +10481,7 @@ struct SideEffectDetailed {
     profile: BlockExecutionProfile,
     included_ids: Vec<Checksum256>,
     retry_traces: Vec<TransactionTrace>,
+    finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     action_samples: Vec<ActionSample>,
     ship_payload: Option<ShipSideEffectPayload>,
     /// Core's reason when the implicit `eosio::onblock` was rejected and rolled back (PRR-087).
@@ -10603,6 +10645,7 @@ impl SideEffectDetailed {
         monitor_enabled: bool,
         light_cache_enabled: bool,
         trx_retry: &crate::trx_retry::TrxRetryDb,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
@@ -10672,6 +10715,7 @@ impl SideEffectDetailed {
             profile: detailed.profile,
             included_ids,
             retry_traces,
+            finality_trx_metas,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error,
@@ -10689,6 +10733,7 @@ impl SideEffectDetailed {
         monitor_enabled: bool,
         light_cache_enabled: bool,
         trx_retry: &crate::trx_retry::TrxRetryDb,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
     ) -> Self {
         let included_ids: Vec<Checksum256> =
             detailed.transaction_traces.iter().map(|t| t.id).collect();
@@ -10759,6 +10804,7 @@ impl SideEffectDetailed {
             profile: detailed.profile,
             included_ids,
             retry_traces,
+            finality_trx_metas,
             action_samples,
             ship_payload,
             onblock_error: detailed.onblock_error.clone(),
@@ -10778,6 +10824,8 @@ struct WriterContext<B: FinalizedBackend> {
     mempool: PendingTrxPool,
     /// Spring-compatible `send_transaction2` (`retry_trx = true`) tracker.
     trx_retry: crate::trx_retry::TrxRetryDb,
+    /// Shared thread-safe Spring `get_transaction_status` tracker (survives Savanna handoff).
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     /// Per-call ABI decode deadline for formatting block-applied retry responses.
     abi_serializer_max_time_ms: u64,
     /// Producer priority lane rules (`[producer.priority_lane]`); `None` produces in FIFO order.
@@ -11597,6 +11645,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
     latest_commitment: Arc<RwLock<Option<(u32, Checksum256)>>>,
     commitment_blocks_committed: Arc<AtomicU64>,
     account_query_index: Option<Arc<AccountQueryIndex>>,
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     drain_trigger_tx: watch::Sender<Option<Duration>>,
     ha_gate: HaSigningGate,
     ha_safety_store: Option<HaSafetyStore>,
@@ -12116,6 +12165,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
                 Arc::clone(&producer_cfg.wall_clock),
                 producer_cfg.abi_serializer_max_time_ms,
             );
+            writer.configure_trx_finality_status(trx_finality_status.clone());
             if !writer.ready() {
                 ensure_legacy_follower_config(
                     &config,
@@ -12628,6 +12678,7 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             pending_priority_commands: Arc::clone(&pending_priority_commands),
             mempool,
             trx_retry: trx_retry_db,
+            trx_finality_status,
             abi_serializer_max_time_ms: producer_cfg.abi_serializer_max_time_ms,
             priority_rules,
             finalizer_worker,
@@ -12870,6 +12921,13 @@ fn run_writer_loop<B: FinalizedBackend + Send>(
             *guard = Arc::new(ctx.ctrl.header_state().clone());
         }
         publish_chain_info(&ctx);
+        if let Some(tracker) = &ctx.trx_finality_status {
+            let hs = ctx.ctrl.header_state();
+            let head_id = ctx.ctrl.head().block_id;
+            let head_ts_us = ctx.timing.slot_to_timestamp_us(hs.timestamp()).unwrap_or(0);
+            let (lib_id, lib_ts_us) = resolve_savanna_lib_id_and_time_us(&ctx, hs);
+            tracker.seed_chain_state(head_id, head_ts_us, lib_id, lib_ts_us);
+        }
         let committed_lib = ctx.ctrl.state().committed_lib_block_num();
         if ctx.finalized_since_durable_sync > 0
             || committed_lib > ctx.provider.block_log_durable_tip()
@@ -14174,6 +14232,12 @@ trait SpeculativeTrxHost {
     fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
         None
     }
+    /// Shared reference to the node's transaction finality status tracker, if enabled.
+    fn trx_finality_status(
+        &self,
+    ) -> Option<&Arc<crate::trx_finality_status::TrxFinalityStatusTracker>> {
+        None
+    }
 }
 
 impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
@@ -14308,6 +14372,12 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for WriterContext<B> {
 
     fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
         Some(&mut self.trx_retry)
+    }
+
+    fn trx_finality_status(
+        &self,
+    ) -> Option<&Arc<crate::trx_finality_status::TrxFinalityStatusTracker>> {
+        self.trx_finality_status.as_ref()
     }
 }
 
@@ -14932,6 +15002,22 @@ fn push_trx_in_writer_timed<H: SpeculativeTrxHost>(
             }
         }
     };
+    if newly_queued && let Some(tracker) = ctx.trx_finality_status() {
+        let executed = trace
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.status == antelope_primitives::TransactionStatus::Executed);
+        let is_onblock = crate::trx_finality_status::is_onblock_trace(&trace);
+        let expiry_us = i64::from(precheck_expiration).saturating_mul(1_000_000);
+        tracker.on_applied_transaction(
+            trace.id,
+            expiry_us,
+            None,
+            executed,
+            trace.scheduled,
+            is_onblock,
+        );
+    }
     (Ok((trace, newly_queued)), exec_started.elapsed())
 }
 
@@ -16406,6 +16492,40 @@ fn record_canonical_block_side_effects<B: FinalizedBackend>(
     })
 }
 
+fn resolve_savanna_lib_id_and_time_us<B: FinalizedBackend>(
+    ctx: &WriterContext<B>,
+    header_state: &SavannaBlockHeaderState,
+) -> (Checksum256, i64) {
+    let lib_num = header_state.last_final_block_num();
+    if let Ok(r) = header_state.core().get_block_reference(lib_num) {
+        let ts_us = ctx.timing.slot_to_timestamp_us(r.timestamp).unwrap_or(0);
+        return (r.block_id, ts_us);
+    }
+    let ts_us = ctx
+        .timing
+        .slot_to_timestamp_us(header_state.core().last_final_block_timestamp())
+        .unwrap_or(0);
+    if lib_num == header_state.block_num() {
+        return (header_state.block_id(), ts_us);
+    }
+    if let Ok(Some(summary)) = ctx
+        .ctrl
+        .state()
+        .get_block_summary((lib_num & 0xffff) as u16)
+    {
+        let id = Checksum256::from_bytes(summary.block_id);
+        if antelope_primitives::BlockHeader::num_from_id(&id) == lib_num {
+            return (id, ts_us);
+        }
+    }
+    if let Some(id) = ctx.provider.block_id_for_num(lib_num) {
+        return (id, ts_us);
+    }
+    let mut id_bytes = [0u8; 32];
+    id_bytes[..4].copy_from_slice(&lib_num.to_be_bytes());
+    (Checksum256(id_bytes), ts_us)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
     ctx: &mut WriterContext<B>,
@@ -16433,6 +16553,10 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         .core()
         .get_block_reference(lib_num)
         .map_or(block_id, |r| r.block_id);
+    let finality_lib = ctx
+        .trx_finality_status
+        .is_some()
+        .then(|| resolve_savanna_lib_id_and_time_us(ctx, &header_state));
     let header_timestamp = header_state.timestamp();
     let header_producer = header_state.header().producer;
     let finalizer_policy_gen = header_state.active_finalizer_policy().generation;
@@ -16781,6 +16905,31 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
         ctx.trx_retry.on_irreversible_block(lib_num, lib_ts_sec);
         let wall_now_sec = (u64::try_from(ctx.clock_now()).unwrap_or(0) / 1_000_000) as u32;
         ctx.trx_retry.sweep_wall_clock_expired(wall_now_sec, now);
+    }
+
+    // 4c. Transaction finality status tracker (`POST /v1/chain/get_transaction_status`).
+    if !ctx.replaying_startup_fork_db
+        && let Some(tracker) = &ctx.trx_finality_status
+    {
+        let block_ts_us = ctx
+            .timing
+            .slot_to_timestamp_us(header_timestamp)
+            .unwrap_or(0);
+        tracker.on_block_start(block_num);
+        for meta in &detailed.finality_trx_metas {
+            tracker.on_applied_transaction(
+                meta.trx_id,
+                meta.expiry_us,
+                Some((block_id, block_ts_us)),
+                meta.executed,
+                meta.scheduled,
+                meta.is_onblock,
+            );
+        }
+        tracker.on_accepted_block(block_id, block_ts_us);
+        if let Some((finality_lib_id, finality_lib_ts_us)) = finality_lib {
+            tracker.on_irreversible_block(finality_lib_id, finality_lib_ts_us);
+        }
     }
 
     // 5. Offload exact Spring SHiP v1 trace/delta/finality serialization, compression, and
@@ -17356,6 +17505,14 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
                 .and_then(PreRecoveredBlock::verified_qc)
         });
         note_priority_rules_writes(ctx, &detailed);
+        let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+            crate::trx_finality_status::collect_applied_block_trx_metas(
+                &parsed,
+                &detailed.transaction_traces,
+            )
+        } else {
+            Vec::new()
+        };
         let side_effects = SideEffectDetailed::from_owned(
             detailed,
             ctx.ship_writer.is_some(),
@@ -17366,6 +17523,7 @@ fn apply_block_in_writer_inner<B: FinalizedBackend>(
             ctx.monitor_enabled,
             ctx.provider.light_proof_cache_enabled(),
             &ctx.trx_retry,
+            finality_trx_metas,
         );
         let block_num = parsed.block_num();
         let block_producer = parsed.signed_header.header.producer;
@@ -17631,6 +17789,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
     struct AppliedBranchBlock {
         billed_cpu_us: Option<u64>,
         detailed: DetailedBlockOutcome,
+        finality_trx_metas: Vec<crate::trx_finality_status::AppliedBlockTrxMeta>,
         header_state: SavannaBlockHeaderState,
         valid_state: SavannaValidState,
         prev_id: Checksum256,
@@ -17676,9 +17835,18 @@ fn execute_branch_switch<B: FinalizedBackend>(
             b_pre_recovered,
         ) {
             Ok(detailed) => {
+                let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+                    crate::trx_finality_status::collect_applied_block_trx_metas(
+                        &b_parsed,
+                        &detailed.transaction_traces,
+                    )
+                } else {
+                    Vec::new()
+                };
                 applied_entries.push(AppliedBranchBlock {
                     billed_cpu_us: topology_billed_cpu_us(&ctx.telemetry, &b_parsed),
                     detailed,
+                    finality_trx_metas,
                     header_state: ctx.ctrl.header_state().clone(),
                     valid_state: ctx.ctrl.valid_state().clone(),
                     prev_id: b_prev,
@@ -17751,6 +17919,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
                 .map(|e| e.detailed.outcome.block_num);
             if let Some(from_bn) = rollback_from {
                 ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+                if let Some(tracker) = &ctx.trx_finality_status {
+                    tracker.on_rollback_to(from_bn);
+                }
             }
             let _ = truncate_ship_for_fork_switch(ctx, rollback_from);
             for entry in applied_entries {
@@ -17765,6 +17936,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
                     ctx.monitor_enabled,
                     ctx.provider.light_proof_cache_enabled(),
                     &ctx.trx_retry,
+                    entry.finality_trx_metas,
                 );
                 let entry_num = side_effects.outcome.block_num;
                 match record_canonical_block_side_effects(
@@ -17832,6 +18004,9 @@ fn execute_branch_switch<B: FinalizedBackend>(
         .map(|e| e.detailed.outcome.block_num);
     if let Some(from_bn) = rollback_from {
         ctx.trx_retry.on_rollback_to(from_bn, Instant::now());
+        if let Some(tracker) = &ctx.trx_finality_status {
+            tracker.on_rollback_to(from_bn);
+        }
     }
     truncate_ship_for_fork_switch(ctx, rollback_from)?;
     let mut last_outcome: Option<BlockApplyOutcome> = None;
@@ -17847,6 +18022,7 @@ fn execute_branch_switch<B: FinalizedBackend>(
             ctx.monitor_enabled,
             ctx.provider.light_proof_cache_enabled(),
             &ctx.trx_retry,
+            entry.finality_trx_metas,
         );
         let (outcome, votes) = record_canonical_block_side_effects(
             ctx,
@@ -19173,6 +19349,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     if !lane_on {
         abort_speculative_before_production(ctx)?;
     }
+    if let Some(tracker) = &ctx.trx_finality_status {
+        tracker.on_block_start(head.block_num.saturating_add(1));
+    }
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core
     // signs before it commits the block, so a refusal leaves the chain state untouched.
@@ -19284,6 +19463,14 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let hs_snap = ctx.ctrl.header_state().clone();
     let valid_snap = ctx.ctrl.valid_state().clone();
     note_priority_rules_writes(ctx, &produced.detailed);
+    let finality_trx_metas = if ctx.trx_finality_status.is_some() {
+        crate::trx_finality_status::collect_applied_block_trx_metas(
+            &produced.signed_block,
+            &produced.detailed.transaction_traces,
+        )
+    } else {
+        Vec::new()
+    };
     let side_effects = SideEffectDetailed::from_borrowed(
         &produced.detailed,
         ctx.ship_writer.is_some(),
@@ -19294,6 +19481,7 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         ctx.monitor_enabled,
         ctx.provider.light_proof_cache_enabled(),
         &ctx.trx_retry,
+        finality_trx_metas,
     );
     // The local vote on the block is deferred until after the reply (PRR-069).
     let (_, drained_votes) = record_canonical_block_side_effects(
@@ -31047,6 +31235,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows,
             scan_time_limit,
             account_query_index: None,
+            trx_finality_status: None,
             read_view: None,
         })
     }
@@ -31237,6 +31426,7 @@ mod prr012_prr045_api_queue_tests {
             max_scanned_rows: 100_000,
             scan_time_limit: None,
             account_query_index: None,
+            trx_finality_status: None,
             read_view: None,
         });
         let release = hold_writer(&handle).await;
@@ -38743,6 +38933,356 @@ mod speculative_production_window_tests {
         );
 
         for node in [api_node, prod] {
+            node.shutdown();
+            node.wait_stopped().await?;
+        }
+        Ok(())
+    }
+
+    /// End-to-end Savanna HTTP + runtime coverage for `POST /v1/chain/get_transaction_status`:
+    /// - Disabled by default: omitted from `/v1/node/get_supported_apis` and returns `404`
+    ///   `invalid_http_request` (`3200006`).
+    /// - Permitted on BOTH producer nodes and `read_mode = "irreversible"` nodes (unlike
+    ///   `trx_retry`).
+    /// - Startup seeds `head_*` and `irreversible_*` immediately before the first new block.
+    /// - Tracks full Spring lifecycle off-writer: `UNKNOWN` -> `LOCALLY_APPLIED` -> `IN_BLOCK`
+    ///   -> `IRREVERSIBLE`, speculative expiry `LOCALLY_APPLIED` -> `FAILED` (omitting `block_*`,
+    ///   retaining `expiration`), and Savanna fork switch `IN_BLOCK` -> `FORKED_OUT` -> `FAILED`
+    ///   (preserving prior `block_number`, `block_id`, `block_timestamp`, and `expiration`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_transaction_status_savanna_end_to_end_http_and_runtime() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let fx = producing_fixture::build(tmp.path());
+        let sk = fixture_private_key(&fx)?;
+        let timing = fx.spec.timing;
+
+        let bls_pub = antelope_crypto::bls_public_key_to_str(&fx.finalizer_key.public_key());
+        let bls_priv = antelope_crypto::bls_secret_key_to_str(fx.finalizer_key.as_bytes());
+        let bls_provider = format!("{bls_pub}=KEY:{bls_priv}");
+
+        let status_cfg = crate::trx_finality_status::TrxFinalityStatusConfig {
+            max_storage_bytes: 64 * 1024 * 1024,
+            success_duration: Duration::from_secs(180),
+            failure_duration: Duration::from_secs(180),
+        };
+
+        let client = reqwest::Client::new();
+
+        // 1. Disabled node (default): route is omitted from get_supported_apis and returns 404.
+        let disabled_node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-disabled"), &fx, true),
+            ProducerNodeConfig::default(),
+        )
+        .await?;
+        let disabled_root = format!("http://{}", disabled_node.http_local_addr().unwrap());
+        let apis: serde_json::Value = client
+            .get(format!("{disabled_root}/v1/node/get_supported_apis"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let api_list = apis["apis"].as_array().context("apis array")?;
+        assert!(
+            !api_list
+                .iter()
+                .any(|v| v.as_str() == Some("/v1/chain/get_transaction_status")),
+            "disabled node must omit get_transaction_status: {apis}"
+        );
+        let (st_404, body_404) = post_chain_api(
+            &client,
+            &format!("{disabled_root}/v1/chain"),
+            "get_transaction_status",
+            serde_json::json!({
+                "id": "1111111111111111111111111111111111111111111111111111111111111111"
+            }),
+        )
+        .await?;
+        assert_eq!(st_404, 404, "{body_404}");
+        assert_eq!(body_404["error"]["code"], 3_200_006, "{body_404}");
+        disabled_node.shutdown();
+        disabled_node.wait_stopped().await?;
+
+        // 2. Permitted on BOTH a producer node AND an `irreversible` read_mode node.
+        let prod_a = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-prod-a"), &fx, true),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone()],
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                trx_finality_status: status_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+        let prod_b = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-prod-b"), &fx, false),
+            ProducerNodeConfig {
+                producer_names: vec![fx.producer],
+                signature_providers: vec![fx.signature_provider.clone(), bls_provider],
+                safety_file: Some(tmp.path().join("tfs-prod-b-safety.dat")),
+                allow_non_durable_safety_store: true,
+                enable_stale_production: true,
+                enable_production_loop: false,
+                vote_only_when_live: false,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let head0 = prod_a.head_state().await?;
+        let head0_time_us = timing.slot_to_timestamp_us(head0.slot)?;
+        let (api_clock_us, api_wall_clock) = make_atomic_clock(head0_time_us);
+
+        let irr_node = NodeRuntime::start_with_producer(
+            make_runtime_cfg(tmp.path().join("tfs-irr"), &fx, true),
+            ProducerNodeConfig {
+                http_read_mode: HttpReadMode::Irreversible,
+                wall_clock: api_wall_clock,
+                trx_finality_status: status_cfg,
+                ..ProducerNodeConfig::default()
+            },
+        )
+        .await?;
+
+        let root = format!("http://{}", irr_node.http_local_addr().unwrap());
+        let base = format!("{root}/v1/chain");
+        let prod_base = format!("http://{}/v1/chain", prod_a.http_local_addr().unwrap());
+
+        // Advertised in sorted order in `/v1/node/get_supported_apis`.
+        let apis: serde_json::Value = client
+            .get(format!("{root}/v1/node/get_supported_apis"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let api_list: Vec<&str> = apis["apis"]
+            .as_array()
+            .context("apis")?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(api_list.contains(&"/v1/chain/get_transaction_status"));
+
+        // 3. Startup seeding: UNKNOWN query before any new block already has non-zero head/irr!
+        let unknown_id = "2222222222222222222222222222222222222222222222222222222222222222";
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": unknown_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "UNKNOWN", "{body}");
+        assert!(body.get("block_number").is_none(), "{body}");
+        assert!(body.get("block_id").is_none(), "{body}");
+        assert!(body.get("block_timestamp").is_none(), "{body}");
+        assert!(body.get("expiration").is_none(), "{body}");
+        assert_eq!(body["head_number"], head0.block_num, "{body}");
+        assert_eq!(body["head_id"], head0.block_id.to_string(), "{body}");
+        assert_eq!(
+            body["irreversible_number"], head0.last_irreversible_block_num,
+            "{body}"
+        );
+        assert_eq!(body["earliest_tracked_block_number"], 0, "{body}");
+
+        // 4. Speculative tx pushed via HTTP -> LOCALLY_APPLIED (omits block_*, keeps expiration).
+        let tx_fork = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfsfrk", 30)?;
+        let tx_fork_id = tx_fork.id()?.to_string();
+        let (st, push_body) =
+            post_chain_api(&client, &base, "send_transaction", packed_json(&tx_fork)?).await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "LOCALLY_APPLIED", "{body}");
+        assert!(body.get("block_number").is_none(), "{body}");
+        assert!(body.get("block_id").is_none(), "{body}");
+        assert!(body.get("block_timestamp").is_none(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // 5. Also push a speculative tx that will NEVER be included -> expires to FAILED
+        //    with block_* omitted and expiration present.
+        let tx_spec_fail = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfsfls", 10)?;
+        let tx_spec_fail_id = tx_spec_fail.id()?.to_string();
+        let (st, push_body) = post_chain_api(
+            &client,
+            &base,
+            "send_transaction",
+            packed_json(&tx_spec_fail)?,
+        )
+        .await?;
+        assert_eq!(st, 202, "{push_body}");
+
+        // 6. Include `tx_fork` on branch A (`prod_a` without BLS votes) -> IN_BLOCK on BOTH
+        //    `prod_a` (producer node!) and `irr_node` (`read_mode = "irreversible"`!).
+        let slot_a1 = head0.slot.as_u32() + 1;
+        let _ = prod_a.push_transaction(tx_fork.clone(), false).await?;
+        let blk_a1 = prod_a
+            .produce_block_for_slot(Some(BlockSlot::new(slot_a1)))
+            .await?
+            .context("blk_a1")?;
+        let blk_a1_num = blk_a1.signed_block.block_num();
+        let blk_a1_id = blk_a1.signed_block.block_id()?.to_string();
+        irr_node.apply_raw_block(blk_a1.raw_signed_block).await?;
+
+        for (label, ep) in [("producer", &prod_base), ("irreversible", &base)] {
+            let (st, body) = post_chain_api(
+                &client,
+                ep,
+                "get_transaction_status",
+                serde_json::json!({ "id": tx_fork_id }),
+            )
+            .await?;
+            assert_eq!(st, 200, "{label}: {body}");
+            assert_eq!(body["state"], "IN_BLOCK", "{label}: {body}");
+            assert_eq!(body["block_number"], blk_a1_num, "{label}: {body}");
+            assert_eq!(body["block_id"], blk_a1_id, "{label}: {body}");
+            assert!(body.get("block_timestamp").is_some(), "{label}: {body}");
+            assert!(body.get("expiration").is_some(), "{label}: {body}");
+            assert_eq!(
+                body["earliest_tracked_block_number"], blk_a1_num,
+                "{label}: {body}"
+            );
+        }
+
+        // 7. Build a competing Savanna branch B on `prod_b` (with BLS votes forming a QC)
+        //    that omits `tx_fork` and includes `tx_win` -> fork switch on `irr_node`!
+        let tx_win = sign_newaccount_trx(&fx, &sk, &head0, "eosio", "tfswin", 60)?;
+        let tx_win_id = tx_win.id()?.to_string();
+        let _ = prod_b.push_transaction(tx_win.clone(), false).await?;
+        let mut next_b_slot = head0.slot.as_u32() + 2;
+        let blk_b1 = prod_b
+            .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+            .await?
+            .context("blk_b1")?;
+        next_b_slot += 1;
+        let blk_b1_num = blk_b1.signed_block.block_num();
+        let blk_b1_id = blk_b1.signed_block.block_id()?.to_string();
+        // Give `prod_b`'s async finalizer worker a moment to cast its BLS vote on `blk_b1`
+        // so `blk_b2` carries a strong QC strictly beating `blk_a1`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let blk_b2 = prod_b
+            .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+            .await?
+            .context("blk_b2")?;
+        next_b_slot += 1;
+
+        irr_node.apply_raw_block(blk_b1.raw_signed_block).await?;
+        irr_node.apply_raw_block(blk_b2.raw_signed_block).await?;
+        assert_eq!(
+            irr_node.head_state().await?.block_num,
+            blk_b1_num + 1,
+            "irr_node must have switched to winning branch B"
+        );
+
+        // `tx_fork` is now FORKED_OUT and retains original `blk_a1` metadata!
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "FORKED_OUT", "{body}");
+        assert_eq!(body["block_number"], blk_a1_num, "{body}");
+        assert_eq!(body["block_id"], blk_a1_id, "{body}");
+        assert!(body.get("block_timestamp").is_some(), "{body}");
+        assert!(body.get("expiration").is_some(), "{body}");
+
+        // `tx_win` is IN_BLOCK on branch B, and earliest_tracked_block_id moved to `blk_b1_id`!
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_win_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IN_BLOCK", "{body}");
+        assert_eq!(body["block_number"], blk_b1_num, "{body}");
+        assert_eq!(body["block_id"], blk_b1_id, "{body}");
+        assert_eq!(body["earliest_tracked_block_id"], blk_b1_id, "{body}");
+
+        // 8. Advance `prod_b` until LIB reaches `blk_b1_num` -> `tx_win` becomes IRREVERSIBLE!
+        let mut steps = 0u32;
+        while irr_node.head_state().await?.last_irreversible_block_num < blk_b1_num {
+            assert!(steps < 20, "Savanna LIB did not reach blk_b1_num");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let blk = prod_b
+                .produce_block_for_slot(Some(BlockSlot::new(next_b_slot)))
+                .await?
+                .context("follow-up block")?;
+            next_b_slot += 1;
+            irr_node.apply_raw_block(blk.raw_signed_block).await?;
+            steps += 1;
+        }
+        let (st, body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_win_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["state"], "IRREVERSIBLE", "{body}");
+        assert_eq!(body["block_number"], blk_b1_num, "{body}");
+        assert!(
+            body["irreversible_number"].as_u64().unwrap() >= u64::from(blk_b1_num),
+            "{body}"
+        );
+
+        // 9. Advance wall clock past both expirations (35s):
+        //    - `tx_spec_fail` (never in block) -> FAILED with block_* OMITTED, expiration PRESENT.
+        //    - `tx_fork` (forked out) -> FAILED with original block_* AND expiration PRESENT!
+        api_clock_us.store(head0_time_us + 35_000_000, Ordering::SeqCst);
+        let (st, spec_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_spec_fail_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{spec_body}");
+        assert_eq!(spec_body["state"], "FAILED", "{spec_body}");
+        assert!(spec_body.get("block_number").is_none(), "{spec_body}");
+        assert!(spec_body.get("block_id").is_none(), "{spec_body}");
+        assert!(spec_body.get("block_timestamp").is_none(), "{spec_body}");
+        assert!(spec_body.get("expiration").is_some(), "{spec_body}");
+
+        let (st, fork_fail_body) = post_chain_api(
+            &client,
+            &base,
+            "get_transaction_status",
+            serde_json::json!({ "id": tx_fork_id }),
+        )
+        .await?;
+        assert_eq!(st, 200, "{fork_fail_body}");
+        assert_eq!(fork_fail_body["state"], "FAILED", "{fork_fail_body}");
+        assert_eq!(
+            fork_fail_body["block_number"], blk_a1_num,
+            "{fork_fail_body}"
+        );
+        assert_eq!(fork_fail_body["block_id"], blk_a1_id, "{fork_fail_body}");
+        assert!(
+            fork_fail_body.get("block_timestamp").is_some(),
+            "{fork_fail_body}"
+        );
+        assert!(
+            fork_fail_body.get("expiration").is_some(),
+            "{fork_fail_body}"
+        );
+
+        for node in [irr_node, prod_a, prod_b] {
             node.shutdown();
             node.wait_stopped().await?;
         }

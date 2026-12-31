@@ -5,9 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Upgrade & Operator Notes
+
+- **Opt-in `POST /v1/chain/get_transaction_status` & rollback (`#295`):**
+  - Enable on any node role (including block producers and `[http].read_mode = "irreversible"`) by setting `[http].transaction_finality_status_max_storage_size_gb = 1` (or higher; `0` disables the endpoint with `404` and omits it from `/v1/node/get_supported_apis`), with optional `transaction_finality_status_success_duration_sec` (default `180`) and `transaction_finality_status_failure_duration_sec` (default `180`).
+  - **Rollback:** `v0.2.0-beta.10` and earlier enforce `deny_unknown_fields` on `[http]`, so remove all `transaction_finality_status_*` keys from `node-config.toml` before rolling back to `v0.2.0-beta.10` or earlier.
+
 ### Features
 
 - Legacy DPoS followers now support `[http].enable_account_queries = true` (`--enable-account-queries` / `POST /v1/chain/get_accounts_by_authorizers`), serving finalized (LIB) authorizer queries off-writer with fail-closed `503` seeding and finality-stall buffer bounds, live updates on legacy LIB advancement without leaking abandoned forks, and seamless handoff into Savanna with zero missed or double-applied finalized blocks (`#294`).
+- Spring-compatible `POST /v1/chain/get_transaction_status` and in-memory transaction finality status tracking (`#295`): opt-in via `[http].transaction_finality_status_max_storage_size_gb` (`--transaction-finality-status-max-storage-size-gb`, default `0` = off), `transaction_finality_status_success_duration_sec` (`--transaction-finality-status-success-duration-sec`, default `180`), and `transaction_finality_status_failure_duration_sec` (`--transaction-finality-status-failure-duration-sec`, default `180`), permitted on any node role and `[http].read_mode`. Serves status lookups off the chain writer (`RwLock`-backed `TrxFinalityStatusTracker`) across both Savanna and legacy DPoS (retaining tracked state seamlessly across the live Savanna handoff), derives exact Spring states (`LOCALLY_APPLIED`, `IN_BLOCK`, `IRREVERSIBLE`, `FORKED_OUT`, `FAILED`, `UNKNOWN`) and wire fields (preserving `block_*` on `FORKED_OUT` and expired-after-forked-out `FAILED` while omitting them on `LOCALLY_APPLIED`, expired-while-speculative `FAILED`, and `UNKNOWN`), enforces strict Spring request body/ID validation (`400` `3200006`), sweeps expired entries by success/failure duration, and evicts oldest block groups down to 90% under storage pressure.
 
 ### Changed
 

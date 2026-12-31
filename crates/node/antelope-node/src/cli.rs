@@ -1869,6 +1869,22 @@ pub struct RunNodeArgs {
     #[arg(long, value_name = "N")]
     pub transaction_retry_max_waiters_per_ip: Option<usize>,
 
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/get_transaction_status`
+    /// (Spring `transaction-finality-status-max-storage-size-gb`; default: 0 = disabled;
+    /// > 0 enables on any node role and read mode).
+    #[arg(long, value_name = "GB")]
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+
+    /// Retention duration in seconds for tracked in-block transactions
+    /// (Spring `transaction-finality-status-success-duration-sec`; default: 180).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+
+    /// Retention duration in seconds for tracked non-in-block transactions
+    /// (Spring `transaction-finality-status-failure-duration-sec`; default: 180).
+    #[arg(long, value_name = "SEC")]
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
+
     /// Opt-in off-writer Linux/glibc `malloc_trim(0)` maintenance task after 60s post-burst quiet
     /// dwell (default: false; off by default on producers).
     #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -2102,6 +2118,12 @@ impl RunNodeArgs {
                 .transaction_retry_included_stall_timeout_sec,
             transaction_retry_max_waiters: self.transaction_retry_max_waiters,
             transaction_retry_max_waiters_per_ip: self.transaction_retry_max_waiters_per_ip,
+            transaction_finality_status_max_storage_size_gb: self
+                .transaction_finality_status_max_storage_size_gb,
+            transaction_finality_status_success_duration_sec: self
+                .transaction_finality_status_success_duration_sec,
+            transaction_finality_status_failure_duration_sec: self
+                .transaction_finality_status_failure_duration_sec,
             allocator_trim_enabled: self.allocator_trim_enabled,
             log_format: self.log_format,
             log_filter: self.log_filter,
@@ -2287,6 +2309,18 @@ impl std::fmt::Debug for RunNodeArgs {
             .field(
                 "transaction_retry_max_waiters_per_ip",
                 &self.transaction_retry_max_waiters_per_ip,
+            )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
             )
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
@@ -3257,6 +3291,7 @@ async fn run_full_node_cmd(args: RunNodeArgs, registry: &ProfileRegistry<'_>) ->
         light_stream_allowed_origin: opts.light_stream_allowed_origin,
         http_read_view_concurrency: opts.http_read_view_concurrency,
         trx_retry: opts.trx_retry,
+        trx_finality_status: opts.trx_finality_status,
         read_only_trx: crate::trx_time_limits::ReadOnlyTrxOptions {
             threads: Some(opts.read_only_trx.threads),
             write_window_time_us: opts.read_only_trx.write_window_time_us,
@@ -5398,6 +5433,31 @@ mod tests {
         );
         assert_eq!(retry_flags.transaction_retry_max_waiters, Some(2_048));
         assert_eq!(retry_flags.transaction_retry_max_waiters_per_ip, Some(32));
+
+        assert_eq!(none.transaction_finality_status_max_storage_size_gb, None);
+        assert_eq!(none.transaction_finality_status_success_duration_sec, None);
+        assert_eq!(none.transaction_finality_status_failure_duration_sec, None);
+        let finality_flags = parse(&[
+            "--transaction-finality-status-max-storage-size-gb",
+            "2",
+            "--transaction-finality-status-success-duration-sec",
+            "240",
+            "--transaction-finality-status-failure-duration-sec",
+            "90",
+        ])
+        .expect("transaction finality status flags");
+        assert_eq!(
+            finality_flags.transaction_finality_status_max_storage_size_gb,
+            Some(2)
+        );
+        assert_eq!(
+            finality_flags.transaction_finality_status_success_duration_sec,
+            Some(240)
+        );
+        assert_eq!(
+            finality_flags.transaction_finality_status_failure_duration_sec,
+            Some(90)
+        );
 
         // Bare flag means true, even when followed by another flag.
         let bare = parse(&["--enable-account-queries", "--max-transaction-time", "-1"])
