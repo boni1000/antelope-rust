@@ -16915,7 +16915,6 @@ fn record_canonical_block_side_effects_inner<B: FinalizedBackend>(
             .timing
             .slot_to_timestamp_us(header_timestamp)
             .unwrap_or(0);
-        tracker.on_block_start(block_num);
         for meta in &detailed.finality_trx_metas {
             tracker.on_applied_transaction(
                 meta.trx_id,
@@ -19348,9 +19347,6 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     let prev_id = head.block_id;
     if !lane_on {
         abort_speculative_before_production(ctx)?;
-    }
-    if let Some(tracker) = &ctx.trx_finality_status {
-        tracker.on_block_start(head.block_num.saturating_add(1));
     }
     // In `[ha_mesh]` mode the lease is checked again immediately before the block signature
     // (PRR-067): production can outlive the lease that was valid when it started. The core

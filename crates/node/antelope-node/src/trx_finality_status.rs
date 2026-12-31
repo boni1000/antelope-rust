@@ -12,7 +12,7 @@
 //!   time-based success/failure expiry sweeps, and 90% storage-cap eviction.
 //! - Zero `unsafe` code.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -39,9 +39,13 @@ pub const DEFAULT_TRX_FINALITY_STATUS_SUCCESS_DURATION_SEC: u64 = 180;
 /// `transaction-finality-status-failure-duration-sec`).
 pub const DEFAULT_TRX_FINALITY_STATUS_FAILURE_DURATION_SEC: u64 = 180;
 
-/// Deterministic estimated in-memory footprint per tracked entry in bytes, accounting for the
-/// entry struct plus primary `HashMap` and secondary `BTreeSet` index overhead.
-pub const ESTIMATED_ENTRY_BYTES: u64 = 256;
+/// Deterministic estimated in-memory footprint per tracked entry in bytes: the entry struct plus
+/// its primary `HashMap` slot and both secondary `BTreeSet` index nodes.
+///
+/// Set above the live heap measured per entry (about 280 bytes with a full hash table, about 430
+/// right after the table doubled). While the table doubles, the old and new tables briefly exist
+/// together, so the peak is higher. `tests/trx_finality_status_memory.rs` checks the value.
+pub const ESTIMATED_ENTRY_BYTES: u64 = 448;
 
 /// Error detail returned when `get_transaction_status` is called on a service without
 /// transaction finality status tracking enabled.
@@ -65,7 +69,8 @@ pub type StatusClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// Configuration for [`TrxFinalityStatusTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrxFinalityStatusConfig {
-    /// Hard estimated memory budget in bytes (`0` = disabled).
+    /// Memory budget in bytes, counted as [`ESTIMATED_ENTRY_BYTES`] per tracked entry (`0` =
+    /// disabled).
     pub max_storage_bytes: u64,
     /// Retention duration for tracked in-block transactions (`IN_BLOCK` / `IRREVERSIBLE`).
     pub success_duration: Duration,
@@ -363,9 +368,6 @@ struct TrackerState {
     /// matching Spring's `by_status_expiry` index for expiry sweeps, fallback eviction, and
     /// `earliest_tracked_block_id` determination.
     by_status_expiry: BTreeSet<(bool, i64, u32, Checksum256)>,
-    /// Speculative transactions applied since the most recent `on_block_start`, awaiting
-    /// promotion by `on_accepted_block`.
-    speculative_trxs: VecDeque<Checksum256>,
     used_bytes: u64,
     head_id: Checksum256,
     head_timestamp_us: i64,
@@ -583,29 +585,6 @@ impl TrackerState {
         self.entries.insert(trx_id, entry);
         self.used_bytes = self.used_bytes.saturating_add(ESTIMATED_ENTRY_BYTES);
         false
-    }
-
-    /// Promotes a previously tracked speculative transaction onto `(block_id, block_timestamp_us)`.
-    /// Safely ignores IDs that were evicted prior to block acceptance.
-    fn promote_speculative_to_block(
-        &mut self,
-        trx_id: Checksum256,
-        block_id: Checksum256,
-        block_timestamp_us: i64,
-    ) -> bool {
-        let Some(old) = self.entries.get(&trx_id).copied() else {
-            return false;
-        };
-        self.remove_entry_indexes(&old);
-        let updated = FinalityStatusEntry {
-            block_id,
-            block_timestamp_us,
-            forked_out: false,
-            ..old
-        };
-        self.insert_entry_indexes(&updated);
-        self.entries.insert(trx_id, updated);
-        true
     }
 
     fn derive_status(&self, trx_id: Checksum256, now_us: i64) -> TransactionStatusResponse {
@@ -841,14 +820,6 @@ impl TrxFinalityStatusTracker {
         state.last_proc_block_num = BlockHeader::num_from_id(&head_id);
     }
 
-    /// Called at the start of a block (`block_start`), clearing the pending speculative deque so
-    /// transactions from an earlier aborted or unincluded speculative session are never promoted
-    /// into a different block.
-    pub fn on_block_start(&self, _block_num: u32) {
-        let mut state = self.write_state();
-        state.speculative_trxs.clear();
-    }
-
     /// Records a speculatively applied (`block == None`) or in-block (`block == Some((id, ts_us))`)
     /// transaction, matching Spring `trx_finality_status_processing::signal_applied_transaction`.
     pub fn on_applied_transaction(
@@ -885,13 +856,7 @@ impl TrxFinalityStatusTracker {
         if !executed || scheduled || is_onblock {
             return;
         }
-        let (entry_block_id, entry_block_ts_us) = match block {
-            Some((bid, bts)) => (bid, bts),
-            None => {
-                state.speculative_trxs.push_back(trx_id);
-                (Checksum256::ZERO, 0)
-            }
-        };
+        let (entry_block_id, entry_block_ts_us) = block.unwrap_or((Checksum256::ZERO, 0));
         let modified = state.upsert_entry(
             trx_id,
             trx_expiry_us,
@@ -905,9 +870,12 @@ impl TrxFinalityStatusTracker {
         }
     }
 
-    /// Processes an accepted canonical block (`accepted_block`), advancing head metadata for empty
-    /// or speculatively-assembled blocks, handling rollbacks, running expiry sweeps, and promoting
-    /// any pending `speculative_trxs`.
+    /// Processes an accepted canonical block (`accepted_block`), advancing head metadata for blocks
+    /// without tracked transactions, handling rollbacks, and running expiry sweeps.
+    ///
+    /// Unlike Spring, this never moves speculative transactions into the block: both writers
+    /// report every transaction of a block, produced or received, through
+    /// [`Self::on_applied_transaction`] with its block first.
     pub fn on_accepted_block(&self, block_id: Checksum256, block_timestamp_us: i64) {
         let now_us = (self.clock)();
         let mut state = self.write_state();
@@ -921,15 +889,6 @@ impl TrxFinalityStatusTracker {
             state.handle_rollback(head_num);
         }
         if state.status_expiry_of_trxs(now_us, self.success_duration_us, self.failure_duration_us) {
-            state.determine_earliest_tracked_block_id();
-        }
-        let mut promoted_any = false;
-        while let Some(trx_id) = state.speculative_trxs.pop_front() {
-            if state.promote_speculative_to_block(trx_id, block_id, block_timestamp_us) {
-                promoted_any = true;
-            }
-        }
-        if promoted_any || state.earliest_tracked_block_id == Checksum256::ZERO {
             state.determine_earliest_tracked_block_id();
         }
         state.last_proc_block_num = head_num;
@@ -1128,9 +1087,8 @@ mod tests {
         assert!(!j1.as_object().unwrap().contains_key("block_timestamp"));
         assert!(j1.as_object().unwrap().contains_key("expiration"));
 
-        // 2. Empty block #10 arrives after on_block_start -> tx1 is NOT falsely promoted!
+        // 2. Empty block #10 arrives -> tx1 is NOT falsely promoted!
         let b10 = make_block_id(10, 0x10);
-        tracker.on_block_start(10);
         tracker.on_accepted_block(b10, t0 + 500_000);
         tracker.read_state().assert_index_invariants();
         assert_eq!(tracker.get_trx_state(tx1), FinalityStatus::LocallyApplied);
@@ -1139,7 +1097,6 @@ mod tests {
         // 3. Block #11 includes tx1 -> IN_BLOCK with block_* and expiration.
         let b11 = make_block_id(11, 0x11);
         let ts11 = t0 + 1_000_000;
-        tracker.on_block_start(11);
         tracker.on_applied_transaction(tx1, exp1, Some((b11, ts11)), true, false, false);
         tracker.on_accepted_block(b11, ts11);
         tracker.read_state().assert_index_invariants();
@@ -1175,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_promotion_via_accepted_block_and_eviction_safety() {
+    fn accepted_block_never_includes_unreported_speculative_transactions() {
         let t0 = 1_700_000_000_000_000i64;
         let (_clock_atom, clock) = make_clock(t0);
         let tracker = TrxFinalityStatusTracker::with_max_storage_bytes(
@@ -1184,26 +1141,38 @@ mod tests {
             Duration::from_secs(180),
             clock,
         );
-        let tx1 = make_trx_id(1);
-        let tx2 = make_trx_id(2);
-        let tx3 = make_trx_id(3);
+        let expiry = t0 + 60_000_000;
+        let txs = [make_trx_id(1), make_trx_id(2), make_trx_id(3)];
 
-        // Start block #1, apply tx1 and tx2 speculatively, then push tx3 which evicts tx1.
-        tracker.on_block_start(1);
-        tracker.on_applied_transaction(tx1, t0 + 60_000_000, None, true, false, false);
-        tracker.on_applied_transaction(tx2, t0 + 60_000_000, None, true, false, false);
-        tracker.on_applied_transaction(tx3, t0 + 60_000_000, None, true, false, false);
+        // Three speculative transactions with room for two: the storage limit evicts one.
+        for tx in txs {
+            tracker.on_applied_transaction(tx, expiry, None, true, false, false);
+        }
         tracker.read_state().assert_index_invariants();
+        assert_eq!(tracker.get_trx_state(txs[0]), FinalityStatus::Unknown);
 
-        // Accepting block #1 must promote surviving speculative txs and skip evicted tx1 without
-        // panicking.
+        // Block #1 reports only tx3, then becomes irreversible: tx2 was not in it.
         let b1 = make_block_id(1, 0x01);
-        tracker.on_accepted_block(b1, t0 + 500_000);
+        let ts1 = t0 + 500_000;
+        tracker.on_applied_transaction(txs[2], expiry, Some((b1, ts1)), true, false, false);
+        tracker.on_accepted_block(b1, ts1);
+        tracker.on_irreversible_block(b1, ts1);
         tracker.read_state().assert_index_invariants();
 
-        assert_eq!(tracker.get_trx_state(tx1), FinalityStatus::Unknown);
-        assert_eq!(tracker.get_trx_state(tx3), FinalityStatus::InBlock);
+        assert_eq!(tracker.get_trx_state(txs[0]), FinalityStatus::Unknown);
+        assert_eq!(
+            tracker.get_trx_state(txs[1]),
+            FinalityStatus::LocallyApplied
+        );
+        assert_eq!(tracker.get_trx_state(txs[2]), FinalityStatus::Irreversible);
         assert_eq!(tracker.earliest_tracked_block_id(), b1);
+
+        // A block with no reported transactions includes nothing either.
+        tracker.on_accepted_block(make_block_id(2, 0x02), ts1 + 500_000);
+        assert_eq!(
+            tracker.get_trx_state(txs[1]),
+            FinalityStatus::LocallyApplied
+        );
     }
 
     #[test]
@@ -1229,11 +1198,9 @@ mod tests {
         let exp_a = t0 + 20_000_000;
         let exp_b = t0 + 20_000_000;
 
-        tracker.on_block_start(11);
         tracker.on_applied_transaction(tx_a, exp_a, Some((b11_old, ts11)), true, false, false);
         tracker.on_accepted_block(b11_old, ts11);
 
-        tracker.on_block_start(12);
         tracker.on_applied_transaction(tx_b, exp_b, Some((b12_old, ts12)), true, false, false);
         tracker.on_accepted_block(b12_old, ts12);
         tracker.read_state().assert_index_invariants();
@@ -1242,7 +1209,6 @@ mod tests {
         // Fork switch: new empty block #11' triggers handle_rollback() via head_num (11) <= 12.
         let b11_new = make_block_id(11, 0xB1);
         let ts11_new = t0 + 1_500_000;
-        tracker.on_block_start(11);
         tracker.on_accepted_block(b11_new, ts11_new);
         tracker.read_state().assert_index_invariants();
 
@@ -1266,7 +1232,6 @@ mod tests {
         // Re-include tx_b in new block #12' -> transitions back to IN_BLOCK with new block ID.
         let b12_new = make_block_id(12, 0xB2);
         let ts12_new = t0 + 2_000_000;
-        tracker.on_block_start(12);
         tracker.on_applied_transaction(tx_b, exp_b, Some((b12_new, ts12_new)), true, false, false);
         tracker.on_accepted_block(b12_new, ts12_new);
         tracker.read_state().assert_index_invariants();
@@ -1369,7 +1334,6 @@ mod tests {
         // tx_spec while retaining tx_ok1.
         let t25 = t0 + 25_000_000;
         clock_atom.store(t25, Ordering::SeqCst);
-        tracker.on_block_start(2);
         tracker.on_applied_transaction(
             tx_ok2,
             t25 + 100_000_000,
@@ -1391,7 +1355,6 @@ mod tests {
         let t65 = t0 + 65_000_000;
         clock_atom.store(t65, Ordering::SeqCst);
         let b3 = make_block_id(3, 0x03);
-        tracker.on_block_start(3);
         tracker.on_accepted_block(b3, t65);
         tracker.read_state().assert_index_invariants();
 
@@ -1403,7 +1366,6 @@ mod tests {
         let t100 = t0 + 100_000_000;
         clock_atom.store(t100, Ordering::SeqCst);
         let b4 = make_block_id(4, 0x04);
-        tracker.on_block_start(4);
         tracker.on_accepted_block(b4, t100);
         tracker.read_state().assert_index_invariants();
 
@@ -1437,7 +1399,6 @@ mod tests {
 
         // Block #1: 3 entries.
         clock_atom.store(ts1, Ordering::SeqCst);
-        tracker.on_block_start(1);
         for i in 1..=3 {
             tracker.on_applied_transaction(
                 make_trx_id(i),
@@ -1457,7 +1418,6 @@ mod tests {
 
         // Block #2: 5 entries -> total now 1 + 3 + 1 + 5 = 10 entries (at cap).
         clock_atom.store(ts2, Ordering::SeqCst);
-        tracker.on_block_start(2);
         for i in 4..=8 {
             tracker.on_applied_transaction(
                 make_trx_id(i),
@@ -1476,7 +1436,6 @@ mod tests {
         // Block #3 adds 11th entry -> triggers ensure_storage(): evicts b1 (3 entries) +
         // tx_spec_old (1 entry, received <= ts1), leaving 6 entries (<= 9) + new entry = 7!
         clock_atom.store(ts3, Ordering::SeqCst);
-        tracker.on_block_start(3);
         let tx_new = make_trx_id(9);
         tracker.on_applied_transaction(
             tx_new,
@@ -1582,7 +1541,6 @@ mod tests {
         // tx_b10 received directly in block #10 at t0 + 5s -> earliest is b10.
         let b10 = make_block_id(10, 0x10);
         clock_atom.store(t0 + 5_000_000, Ordering::SeqCst);
-        tracker.on_block_start(10);
         tracker.on_applied_transaction(
             make_trx_id(2),
             t0 + 60_000_000,
@@ -1598,7 +1556,6 @@ mod tests {
         // refreshes earliest_tracked_block_id via `by_status_expiry` `(true, min received)`!
         let b11 = make_block_id(11, 0x11);
         clock_atom.store(t0 + 10_000_000, Ordering::SeqCst);
-        tracker.on_block_start(11);
         tracker.on_applied_transaction(
             tx_early,
             t0 + 60_000_000,
@@ -1643,7 +1600,6 @@ mod tests {
         for b in 1..=50u32 {
             let bid = make_block_id(b, (b & 0xFF) as u8);
             let ts = t0 + i64::from(b) * 500_000;
-            tracker.on_block_start(b);
             tracker.on_applied_transaction(
                 make_trx_id(b),
                 t0 + 60_000_000,

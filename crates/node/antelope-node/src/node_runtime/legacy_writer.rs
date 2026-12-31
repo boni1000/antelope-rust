@@ -646,7 +646,6 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             self.settle_included(&joined);
             if let Some(tracker) = &self.trx_finality_status {
                 let block_ts_us = self.timing.slot_to_timestamp_us(joined.slot).unwrap_or(0);
-                tracker.on_block_start(joined.block_num);
                 for meta in &joined.finality_trx_metas {
                     tracker.on_applied_transaction(
                         meta.trx_id,
