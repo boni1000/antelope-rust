@@ -19224,8 +19224,10 @@ fn produce_block_in_writer<B: FinalizedBackend>(
         head.block_num,
         head.last_irreversible_block_num,
     );
-    if at_reversible_limit && (explicit_slot.is_some() || !restart_block_due(ctx, ctx.clock_now()))
-    {
+    let plan_now_us = ctx.clock_now();
+    let mut restart_block =
+        at_reversible_limit && explicit_slot.is_none() && restart_block_due(ctx, plan_now_us);
+    if at_reversible_limit && !restart_block {
         if explicit_slot.is_none() {
             publish_production_gate(ctx, Some("max_reversible"));
         }
@@ -19235,8 +19237,6 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     // Wall-clock gates (PRR-042): Spring stale production and `max-irreversible-block-age`.
     // Evaluated before slot selection so the gauge also holds between our slots; logged only
     // when one of our slots is due, as in Spring. Explicit-slot production bypasses them.
-    let plan_now_us = ctx.clock_now();
-    let mut restart_block = at_reversible_limit;
     let wall_clock_gate = if explicit_slot.is_none() {
         let gate = wall_clock_production_gate(ctx, head.slot, plan_now_us);
         let label = gate.map(ProductionGateReason::metric_label);
@@ -19245,7 +19245,9 @@ fn produce_block_in_writer<B: FinalizedBackend>(
             label.or(at_reversible_limit.then_some("max_reversible")),
         );
         match gate {
-            Some(ProductionGateReason::NoRecentVotes(_)) if restart_block_due(ctx, plan_now_us) => {
+            Some(ProductionGateReason::NoRecentVotes(_))
+                if restart_block || restart_block_due(ctx, plan_now_us) =>
+            {
                 restart_block = true;
                 None
             }
@@ -19268,10 +19270,6 @@ fn produce_block_in_writer<B: FinalizedBackend>(
                 maybe_finish_armed_drain_on_idle(ctx, None);
                 return Ok(None);
             }
-            ProductionPlan::Produce {
-                slot,
-                deadline_unix_us,
-            } if restart_block => (slot, Some(deadline_unix_us.min(plan_now_us))), // no transactions
             ProductionPlan::Produce {
                 slot,
                 deadline_unix_us,
@@ -19361,14 +19359,18 @@ fn produce_block_in_writer<B: FinalizedBackend>(
     if lane_on {
         abort_speculative_before_production(ctx)?;
     }
-    let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) =
+    let ((candidates, pre_recovered_txs, candidate_lanes), priority_lane) = if restart_block {
+        // Only for the finalizers to vote on: the mempool waits until finality is back.
+        (BlockCandidates::default(), None)
+    } else {
         match snapshot_block_candidates(ctx, slot_sec, head.block_num.saturating_add(1)) {
             Ok(snapshot) => snapshot,
             Err(err) if err.is_local_fault() => {
                 return Err(mark_writer_fatal(ctx, err.into()));
             }
             Err(err) => return Err(err.into()),
-        };
+        }
+    };
     if !pre_recovered_txs.is_empty() {
         ctx.fast_path_counters
             .prerecover_mempool_hints_supplied

@@ -49,10 +49,12 @@ use antelope_node::producer::{
 use antelope_node::replay::ReplayBackendKind;
 use antelope_primitives::codec::{FcDecode, FcEncode, FcWriter};
 use antelope_primitives::{
-    BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec, Checksum256,
-    FinalityExtension, FinalityLeafNode, ForkExtensions, HeaderExtension, IdentitySpec,
-    IncrementalMerkleTree, KeyWeight, Name, NetworkSpec, ProducerAuthority,
-    ProducerAuthoritySchedule, ProposerPolicy, QcClaim, SignedBlock, TimingSpec, WirePublicKey,
+    Action, BlockHeader, BlockSigningAuthority, BlockSigningAuthorityV0, BlockSlot, ChainSpec,
+    Checksum256, CompressionType, FinalityExtension, FinalityLeafNode, ForkExtensions,
+    HeaderExtension, IdentitySpec, IncrementalMerkleTree, KeyWeight, Name, NetworkSpec,
+    PackedTransaction, PermissionLevel, ProducerAuthority, ProducerAuthoritySchedule,
+    ProposerPolicy, QcClaim, SignedBlock, SignedTransaction, TimingSpec, Transaction,
+    TransactionHeader, VarUint32, WirePublicKey,
 };
 use antelope_state::types::{
     AccountMetadataRow, AccountRow, ActivatedProtocolFeature, ChainConfig,
@@ -90,6 +92,12 @@ impl ManualClock {
     fn wall_clock(&self) -> WallClock {
         let inner = Arc::clone(&self.0);
         Arc::new(move || inner.load(Ordering::SeqCst))
+    }
+
+    /// Moves on by 1 us with every reading, so a later reading is never equal to an earlier one.
+    fn ticking_wall_clock(&self) -> WallClock {
+        let inner = Arc::clone(&self.0);
+        Arc::new(move || inner.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -643,6 +651,43 @@ fn metric_value(metrics: &str, name: &str) -> Option<i64> {
         let rest = line.strip_prefix(name)?.strip_prefix(' ')?;
         rest.trim().parse().ok()
     })
+}
+
+/// A transaction of `proda` that always succeeds: an action on an account without a contract.
+fn proda_transaction(fx: &Fixture, head: &HeadState) -> PackedTransaction {
+    let head_ms = fx.spec.timing.slot_to_timestamp_ms(head.slot).unwrap();
+    let mut header = TransactionHeader {
+        expiration: u32::try_from(head_ms / 1_000).unwrap() + 300,
+        ref_block_num: 0,
+        ref_block_prefix: 0,
+        max_net_usage_words: VarUint32(0),
+        max_cpu_usage_ms: 0,
+        delay_sec: VarUint32(0),
+    };
+    header.set_reference_block(&head.block_id);
+    let transaction = Transaction {
+        header,
+        context_free_actions: vec![],
+        actions: vec![Action {
+            account: n("proda"),
+            name: n("noop"),
+            authorization: vec![PermissionLevel {
+                actor: n("proda"),
+                permission: well_known_name("active"),
+            }],
+            data: vec![],
+        }],
+        transaction_extensions: vec![],
+    };
+    let digest = transaction
+        .sig_digest(&fx.spec.network.chain_id, &[])
+        .unwrap();
+    let signed = SignedTransaction {
+        transaction,
+        signatures: vec![fx.prod_sk.sign_digest(&digest).unwrap()],
+        context_free_data: vec![],
+    };
+    PackedTransaction::from_signed_transaction(&signed, CompressionType::None).unwrap()
 }
 
 async fn produce_at(node: &NodeRuntimeHandle, slot: BlockSlot) -> Vec<u8> {
@@ -1251,6 +1296,7 @@ async fn prr052_max_reversible_pause_makes_one_block_a_turn_until_finality_retur
     // when too many finalizers are away.
     let clock = ManualClock::new(ts(&fx, fx.genesis_slot.as_u32()) + 1_000);
     let mut pcfg = producer_cfg(&fx, &fx.prod_sk, "proda", true, true, true, Some(&clock));
+    pcfg.wall_clock = clock.ticking_wall_clock();
     pcfg.max_reversible_blocks = 4;
     let node = NodeRuntime::start_with_producer(
         runtime_cfg(&fx, tmp.path().join("proda"), true, Vec::new()),
@@ -1269,10 +1315,16 @@ async fn prr052_max_reversible_pause_makes_one_block_a_turn_until_finality_retur
     clock.set(start_of(&fx, r + 5));
     wait_production_gate(monitor, MAX_REVERSIBLE_GATE, 1).await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(node.head_state().await.unwrap().slot.as_u32(), r + 4);
+    let head = node.head_state().await.unwrap();
+    assert_eq!(head.slot.as_u32(), r + 4);
+    let trx = proda_transaction(&fx, &head);
+    node.push_transaction(trx.clone(), false)
+        .await
+        .expect("a paused producer still takes transactions");
 
     // Our next round starts more than a whole turn after the head: one block is still made, so
-    // that returning finalizers have a recent block to vote on, but not a second one.
+    // that returning finalizers have a recent block to vote on, but not a second one. It leaves
+    // the transaction in the mempool.
     produce_on_clock(&node, &fx, &clock, r + 24).await;
     clock.set(start_of(&fx, r + 25));
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1283,6 +1335,7 @@ async fn prr052_max_reversible_pause_makes_one_block_a_turn_until_finality_retur
         "a second block in the same turn"
     );
     assert_eq!(head.last_irreversible_block_num, lib);
+    assert_eq!(node.mempool_len().await.unwrap(), 1);
 
     // The finalizer is back. Its QC on the head is newer than the head's claim, so a block
     // follows in every slot until finality catches up; then the pause is over.
@@ -1299,6 +1352,21 @@ async fn prr052_max_reversible_pause_makes_one_block_a_turn_until_finality_retur
         "finality did not come back (LIB #{}, head #{})",
         head.last_irreversible_block_num,
         head.block_num
+    );
+
+    // The pause is over, so the transaction is in a block. No block started past its deadline.
+    produce_on_clock(&node, &fx, &clock, r + 53).await;
+    assert_eq!(node.mempool_len().await.unwrap(), 0);
+    let again = node.push_transaction(trx, false).await;
+    assert!(
+        matches!(&again, Err(e) if e.to_string().contains("duplicate transaction")),
+        "the transaction is in no block: {again:?}"
+    );
+    let metrics = fetch_metrics(monitor).await;
+    assert_eq!(
+        metric_value(&metrics, "antelope_produced_blocks_past_deadline_total"),
+        Some(0),
+        "{metrics}"
     );
     stop(node).await;
 }
