@@ -499,6 +499,16 @@ pub struct HttpConfigSection {
     /// (default `0` = disabled / bounded by `transaction_retry_max_waiters`; leave `0` behind a
     /// reverse proxy and set a positive cap only for direct client connections).
     pub transaction_retry_max_waiters_per_ip: Option<usize>,
+    /// Maximum in-memory storage budget in GiB for `POST /v1/chain/get_transaction_status`
+    /// (Spring `transaction-finality-status-max-storage-size-gb`; default `0` = disabled;
+    /// `> 0` enables on any node role and read mode, including producers and `irreversible`).
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+    /// Retention duration in seconds for tracked in-block transactions
+    /// (Spring `transaction-finality-status-success-duration-sec`; default `180`).
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+    /// Retention duration in seconds for tracked non-in-block transactions
+    /// (Spring `transaction-finality-status-failure-duration-sec`; default `180`).
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
 }
 
 impl fmt::Debug for HttpConfigSection {
@@ -554,6 +564,18 @@ impl fmt::Debug for HttpConfigSection {
             .field(
                 "transaction_retry_max_waiters_per_ip",
                 &self.transaction_retry_max_waiters_per_ip,
+            )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
             )
             .finish()
     }
@@ -1997,6 +2019,9 @@ pub struct RunCliOverrides {
     pub transaction_retry_included_stall_timeout_sec: Option<u32>,
     pub transaction_retry_max_waiters: Option<usize>,
     pub transaction_retry_max_waiters_per_ip: Option<usize>,
+    pub transaction_finality_status_max_storage_size_gb: Option<u64>,
+    pub transaction_finality_status_success_duration_sec: Option<u64>,
+    pub transaction_finality_status_failure_duration_sec: Option<u64>,
     pub allocator_trim_enabled: Option<bool>,
     pub log_format: Option<LogFormat>,
     pub log_filter: Option<String>,
@@ -2189,6 +2214,18 @@ impl fmt::Debug for RunCliOverrides {
                 "transaction_retry_max_waiters_per_ip",
                 &self.transaction_retry_max_waiters_per_ip,
             )
+            .field(
+                "transaction_finality_status_max_storage_size_gb",
+                &self.transaction_finality_status_max_storage_size_gb,
+            )
+            .field(
+                "transaction_finality_status_success_duration_sec",
+                &self.transaction_finality_status_success_duration_sec,
+            )
+            .field(
+                "transaction_finality_status_failure_duration_sec",
+                &self.transaction_finality_status_failure_duration_sec,
+            )
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("log_filter", &self.log_filter)
@@ -2352,6 +2389,8 @@ pub struct ResolvedRunOptions {
     pub light_proof_cache_blocks: usize,
     /// Resolved `[http]` transaction retry settings (`send_transaction2` `retry_trx = true`).
     pub trx_retry: crate::trx_retry::TrxRetryConfig,
+    /// Resolved `[http]` transaction finality status settings (`get_transaction_status`).
+    pub trx_finality_status: crate::trx_finality_status::TrxFinalityStatusConfig,
     /// `[node] allocator_trim_enabled` (default `false`; opt-in off-writer Linux/glibc arena trim).
     pub allocator_trim_enabled: bool,
     /// `[node] log_format` (`compact`, `json`, or `spring`).
@@ -2605,6 +2644,7 @@ impl fmt::Debug for ResolvedRunOptions {
             )
             .field("light_proof_cache_blocks", &self.light_proof_cache_blocks)
             .field("trx_retry", &self.trx_retry)
+            .field("trx_finality_status", &self.trx_finality_status)
             .field("allocator_trim_enabled", &self.allocator_trim_enabled)
             .field("log_format", &self.log_format)
             .field("cli_log_filter", &self.cli_log_filter)
@@ -3332,6 +3372,22 @@ pub fn resolve_run_options_with_registry(
         http_read_mode,
     )
     .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
+    let trx_finality_status = crate::trx_finality_status::TrxFinalityStatusConfig::resolve(
+        cli.transaction_finality_status_max_storage_size_gb
+            .or(cfg.http.transaction_finality_status_max_storage_size_gb)
+            .unwrap_or(crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_MAX_STORAGE_SIZE_GB),
+        cli.transaction_finality_status_success_duration_sec
+            .or(cfg.http.transaction_finality_status_success_duration_sec)
+            .unwrap_or(
+                crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_SUCCESS_DURATION_SEC,
+            ),
+        cli.transaction_finality_status_failure_duration_sec
+            .or(cfg.http.transaction_finality_status_failure_duration_sec)
+            .unwrap_or(
+                crate::trx_finality_status::DEFAULT_TRX_FINALITY_STATUS_FAILURE_DURATION_SEC,
+            ),
+    )
+    .map_err(|e| anyhow::anyhow!("[http] {e}"))?;
     let allocator_trim_enabled = cli
         .allocator_trim_enabled
         .or(cfg.node.allocator_trim_enabled)
@@ -3647,6 +3703,7 @@ pub fn resolve_run_options_with_registry(
         light_stream_allowed_origin: cfg.http.light_stream_allowed_origin,
         light_proof_cache_blocks,
         trx_retry,
+        trx_finality_status,
         allocator_trim_enabled,
         log_format: {
             cli.log_format
@@ -5382,6 +5439,110 @@ finality_data_history = false
         assert!(
             format!("{waiters_err:#}").contains("transaction_retry_max_waiters"),
             "{waiters_err:#}"
+        );
+    }
+
+    #[test]
+    fn transaction_finality_status_config_resolution_and_validation() {
+        let defaults = resolve_toml("", RunCliOverrides::default()).unwrap();
+        assert!(!defaults.trx_finality_status.is_enabled());
+        assert_eq!(defaults.trx_finality_status.max_storage_bytes, 0);
+        assert_eq!(
+            defaults.trx_finality_status.success_duration,
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            defaults.trx_finality_status.failure_duration,
+            Duration::from_secs(180)
+        );
+
+        // Unlike trx_retry, Spring allows transaction finality status tracking on producer nodes
+        // AND with read_mode = "irreversible".
+        let toml = "[http]\nread_mode = \"irreversible\"\n\
+                    transaction_finality_status_max_storage_size_gb = 3\n\
+                    transaction_finality_status_success_duration_sec = 240\n\
+                    transaction_finality_status_failure_duration_sec = 90\n\
+                    [producer]\nnames = [\"proda\"]\n";
+        let from_toml = resolve_toml(toml, RunCliOverrides::default()).unwrap();
+        assert!(from_toml.trx_finality_status.is_enabled());
+        assert_eq!(
+            from_toml.trx_finality_status.max_storage_bytes,
+            3 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            from_toml.trx_finality_status.success_duration,
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            from_toml.trx_finality_status.failure_duration,
+            Duration::from_secs(90)
+        );
+
+        // CLI flags override TOML values.
+        let from_cli = resolve_toml(
+            toml,
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_success_duration_sec: Some(60),
+                transaction_finality_status_failure_duration_sec: Some(30),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            from_cli.trx_finality_status.max_storage_bytes,
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            from_cli.trx_finality_status.success_duration,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            from_cli.trx_finality_status.failure_duration,
+            Duration::from_secs(30)
+        );
+
+        // Byte multiplication overflow fails cleanly at startup.
+        let gb_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{gb_err:#}").contains("transaction_finality_status_max_storage_size_gb"),
+            "{gb_err:#}"
+        );
+
+        // Duration microsecond conversion overflows fail cleanly at startup.
+        let suc_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_success_duration_sec: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{suc_err:#}").contains("transaction_finality_status_success_duration_sec"),
+            "{suc_err:#}"
+        );
+
+        let fail_err = resolve_toml(
+            "",
+            RunCliOverrides {
+                transaction_finality_status_max_storage_size_gb: Some(1),
+                transaction_finality_status_failure_duration_sec: Some(u64::MAX),
+                ..RunCliOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{fail_err:#}").contains("transaction_finality_status_failure_duration_sec"),
+            "{fail_err:#}"
         );
     }
 

@@ -166,6 +166,10 @@ enable_producer_api = false
 # transaction_retry_included_stall_timeout_sec = 300 # Validated when storage > 0: must be >= 30 (408 deadline_exception for included txs if finality stalls)
 # transaction_retry_max_waiters = 1024              # Validated when storage > 0: must be >= 1 (global held async retry waiter & tracker cap)
 # transaction_retry_max_waiters_per_ip = 0          # Optional per-socket-IP cap (0 = disabled, recommended behind reverse proxies; set > 0 only for direct client connections; X-Forwarded-For is never trusted)
+# Spring `POST /v1/chain/get_transaction_status` tracker (0 = disabled/404; > 0 enables on any node role including producers and `read_mode = "irreversible"`):
+# transaction_finality_status_max_storage_size_gb = 0
+# transaction_finality_status_success_duration_sec = 180
+# transaction_finality_status_failure_duration_sec = 180
 
 # [storage]
 # Opt-in scan-resistant 64-shard S3-FIFO L1 hot-row cache over finalized state (Phase 1, read-tier only;

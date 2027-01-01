@@ -79,9 +79,11 @@ resume once the first proper Savanna checkpoint commits.
 
 HTTP `head` mode (all backends, including `mem`, served from reversible head on the
 chain writer's query lane), opt-in `speculative` mode (all backends, keeping accepted
-pending writes in the pending speculative block), and `irreversible` mode (`mdbx`/`redb`,
-served off-writer at LIB) all serve full chain-state reads and speculative transactions
-before the handoff
+pending writes in the pending speculative block), `irreversible` mode (`mdbx`/`redb`,
+served off-writer at LIB), and opt-in `[http].enable_account_queries = true` (all
+backends, serving `/v1/chain/get_accounts_by_authorizers` from the off-writer finalized
+authorizer index with seamless continuity across the Savanna handoff) all work before
+the handoff
 (see [APIs & Monitoring](./apis-and-monitoring.md#writer-api-queue-abi-deadlines--finalized-read-mode)).
 Starting from a plain legacy `genesis.json` or resuming with an existing populated
 on-disk SHiP archive records legacy DPoS SHiP history immediately (published at head on
@@ -90,7 +92,9 @@ continues across the Savanna handoff. Starting from a legacy snapshot with an em
 RAM-only SHiP store begins recording only once the node hands off to Savanna (writing
 `initial_state` on disk when `[ship].initial_state = "full"` and `chain_state_history = true`;
 bootstrap an indexer from a snapshot if the stream has no initial state). Do not configure
-production, finalizer keys, HA, indexing or WebTransport light proofs on a legacy start.
+production (`[producer].names`, `[http].enable_producer_api`), finalizer keys, `[ha_mesh]`,
+`[deep_api]`, `[wormdb]`, `[node].state_commitment_hook`, or `[light_webtransport]` on a
+legacy start.
 
 ### `[node]`
 
@@ -338,6 +342,9 @@ The deterministic three-region simulation assigns every within-region RTT 6 ms a
 | `transaction_retry_included_stall_timeout_sec` | Integer (`u32`) | `300` | CLI `--transaction-retry-included-stall-timeout-sec <SEC>`. Maximum time in seconds an **already-included** retry transaction waits for LIB or `retry_trx_num_blocks` confirmation before timing out with HTTP `408` `deadline_exception` naming the reversible block (never `3040005` `expired_tx_exception`, which applies strictly to unseen transactions via LIB timestamp or the `30 s` wall-clock grace). Validated only when `transaction_retry_max_storage_size_gb > 0` (`>= 30`; default `300` comfortably exceeds legacy DPoS ~165 s LIB lag). |
 | `transaction_retry_max_waiters` | Integer (`usize`) | `1024` | CLI `--transaction-retry-max-waiters <N>`. Maximum concurrently held async HTTP retry waiters and tracked retry transactions (separate from regular HTTP concurrency so held retry requests never starve normal RPCs). Enforced before speculative execution, tracking, or P2P gossip (`500` `3080000` `tx_resource_exhaustion`). Validated only when `transaction_retry_max_storage_size_gb > 0` (`>= 1`). **Reverse-proxy timeout guidance (Spring difference):** disconnecting or closing an HTTP request untracks the entry and stops further re-broadcasts so disconnected clients cannot pin waiter slots; behind a reverse proxy, set upstream read/idle timeouts above `transaction_retry_max_expiration_sec + transaction_retry_included_stall_timeout_sec + 15 s` (up to `435 s` at default settings). |
 | `transaction_retry_max_waiters_per_ip` | Integer (`usize`) | `0` | CLI `--transaction-retry-max-waiters-per-ip <N>`. Optional opt-in cap on concurrently held async HTTP retry waiters per canonical socket peer IP (`0` = disabled / bounded only by `transaction_retry_max_waiters`). Leave `0` behind a reverse proxy (where all traffic arrives from proxy IPs; `X-Forwarded-For` is never trusted) and set a positive value only when clients connect directly. Enforced before speculative execution, tracking, or P2P gossip (`500` `3080000` `tx_resource_exhaustion`). |
+| `transaction_finality_status_max_storage_size_gb` | Integer (`u64`) | `0` | CLI `--transaction-finality-status-max-storage-size-gb <GB>`. Spring `transaction-finality-status-max-storage-size-gb`: in-memory storage budget in GiB for `POST /v1/chain/get_transaction_status`, counted as an estimated 448 bytes per tracked transaction. The oldest entries are evicted at the limit. Real memory use can briefly exceed the budget while the table grows, so leave some headroom (`0` disables the route with `404` and omits it from `/v1/node/get_supported_apis`; `> 0` enables on any node role including block producers and `read_mode = "irreversible"`). Values that overflow byte multiplication fail cleanly at startup. |
+| `transaction_finality_status_success_duration_sec` | Integer (`u64`) | `180` | CLI `--transaction-finality-status-success-duration-sec <SEC>`. Spring `transaction-finality-status-success-duration-sec`: retention duration in seconds for tracked in-block transactions (`IN_BLOCK` / `IRREVERSIBLE`). Values that overflow microsecond conversion fail cleanly at startup. |
+| `transaction_finality_status_failure_duration_sec` | Integer (`u64`) | `180` | CLI `--transaction-finality-status-failure-duration-sec <SEC>`. Spring `transaction-finality-status-failure-duration-sec`: retention duration in seconds for tracked non-in-block transactions (`LOCALLY_APPLIED` / `FORKED_OUT` / `FAILED`). Values that overflow microsecond conversion fail cleanly at startup. |
 
 The 32 MiB proof window holds roughly eight consecutive blocks with close to
 4 MiB of [action details](./apis-and-monitoring.md#action-proof-coverage) each.

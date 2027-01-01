@@ -3936,6 +3936,41 @@ impl<B: FinalizedBackend> SavannaChainController<B> {
         self.reversible_write_sets.len()
     }
 
+    /// Seeds post-finality write sets carried across a live legacy-to-Savanna handoff (blocks
+    /// above the last legacy checkpoint up to the critical block, in ascending block order).
+    ///
+    /// Any block already at or below the controller's consensus LIB (i.e. IF genesis) is
+    /// delivered immediately to the installed [`StateCommitmentHook`]; blocks above LIB are
+    /// buffered in `reversible_write_sets` so subsequent Savanna LIB advancement delivers them
+    /// contiguously with zero gap or duplicate.
+    pub fn seed_transition_write_sets(
+        &mut self,
+        write_sets: Vec<BlockWriteSet>,
+    ) -> Result<(), ChainError> {
+        if self.commitment_hook.is_none() || write_sets.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(
+            write_sets
+                .windows(2)
+                .all(|w| w[0].block_num < w[1].block_num),
+            "transition write sets must be strictly ascending by block_num"
+        );
+        let lib_block_num = self.header_state.last_final_block_num();
+        for ws in write_sets {
+            if ws.block_num <= lib_block_num {
+                if let Some(hook) = self.commitment_hook.as_mut()
+                    && let Some(digest) = hook.on_irreversible_write_set(&ws)?
+                {
+                    self.latest_state_commitment = Some((ws.block_num, digest));
+                }
+            } else {
+                self.reversible_write_sets.insert(ws.block_num, ws);
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_block_id_for_lib(&self, lib_block_num: u32) -> Result<Checksum256, ChainError> {
         if let Some(entry) = self
             .reversible_history

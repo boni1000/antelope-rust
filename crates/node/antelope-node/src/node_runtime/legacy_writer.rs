@@ -1,9 +1,21 @@
 //! Drive the DPoS phase on the same command channel and provider as its Savanna successor.
 
 use super::legacy_follower::{
-    BranchSwitch, JoinedBlock, LegacyFollower, LegacyShipConfig, LegacyShipRecorder,
+    BranchSwitch, JoinedBlock, LegacyFollower, LegacyFollowerHandoff, LegacyShipConfig,
+    LegacyShipRecorder,
 };
 use super::*;
+
+/// Ownership handoff returned by [`LegacyWriter::handoff`].
+pub(super) struct LegacyWriterHandoff<B: FinalizedBackend> {
+    pub(super) controller: SavannaChainController<B>,
+    pub(super) forks: ForkDbStore,
+    pub(super) prepared_ship: PreparedShip,
+    pub(super) mempool: PendingTrxPool,
+    pub(super) subjective_billing: antelope_chain::SubjectiveBillingEngine,
+    pub(super) transition_write_sets: Vec<antelope_state::BlockWriteSet>,
+    pub(super) account_query_hook_dropped_at: Option<u32>,
+}
 
 pub(super) struct LegacyWriter<B: FinalizedBackend> {
     follower: LegacyFollower<B>,
@@ -39,6 +51,8 @@ pub(super) struct LegacyWriter<B: FinalizedBackend> {
     trx_policy: antelope_chain::SpeculativeTrxPolicy,
     /// Spring-compatible `send_transaction2` (`retry_trx = true`) tracker.
     trx_retry: crate::trx_retry::TrxRetryDb,
+    /// Shared thread-safe Spring `get_transaction_status` tracker (survives Savanna handoff).
+    trx_finality_status: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
     /// Optional P2P gossip hub for re-broadcasting unseen retry transactions.
     gossip: Option<GossipHub>,
     /// Wall clock behind retry expiration checks and LIB-stall expiry sweeps.
@@ -453,6 +467,7 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             pending_priority_commands: Arc::new(AtomicUsize::new(0)),
             trx_policy: antelope_chain::SpeculativeTrxPolicy::default(),
             trx_retry: crate::trx_retry::TrxRetryDb::disabled(),
+            trx_finality_status: None,
             gossip: None,
             clock: crate::producer::system_wall_clock(),
             abi_serializer_max_time_ms: crate::http_api::DEFAULT_ABI_SERIALIZER_MAX_TIME_MS,
@@ -543,6 +558,24 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.abi_serializer_max_time_ms = abi_serializer_max_time_ms;
     }
 
+    /// Configures the optional PRR-044 `get_accounts_by_authorizers` index and its finality-stall
+    /// reversible buffer cap (`0` = unbounded) on the legacy follower.
+    pub(super) fn configure_account_query_index(
+        &mut self,
+        index: Option<Arc<AccountQueryIndex>>,
+        cap: usize,
+    ) {
+        self.follower.configure_account_query_index(index, cap);
+    }
+
+    /// Configured in-memory reversible block cap of the underlying [`ChainState`].
+    pub(super) fn reversible_max_in_memory_blocks(&self) -> u32 {
+        self.follower
+            .state()
+            .reversible_limits()
+            .max_in_memory_blocks
+    }
+
     /// Transfers ownership of the [`crate::trx_retry::TrxRetryDb`] to the Savanna writer upon
     /// activation handoff so tracked retry transactions survive the consensus switch.
     pub(super) fn take_trx_retry(&mut self) -> crate::trx_retry::TrxRetryDb {
@@ -550,6 +583,29 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             &mut self.trx_retry,
             crate::trx_retry::TrxRetryDb::disabled(),
         )
+    }
+
+    /// Attaches the shared [`crate::trx_finality_status::TrxFinalityStatusTracker`] and seeds it
+    /// with the legacy writer's current head and LIB metadata.
+    pub(super) fn configure_trx_finality_status(
+        &mut self,
+        tracker: Option<Arc<crate::trx_finality_status::TrxFinalityStatusTracker>>,
+    ) {
+        if let Some(tracker) = tracker {
+            self.follower.set_collect_finality_trx_metas(true);
+            let head_id = self.follower.id();
+            let head_ts_us = self
+                .timing
+                .slot_to_timestamp_us(self.follower.head().timestamp)
+                .unwrap_or(0);
+            let (_, lib_id) = self.follower.lib();
+            let lib_ts_us = self
+                .timing
+                .slot_to_timestamp_us(self.follower.lib_slot())
+                .unwrap_or(0);
+            tracker.seed_chain_state(head_id, head_ts_us, lib_id, lib_ts_us);
+            self.trx_finality_status = Some(tracker);
+        }
     }
 
     /// Marks the transactions of a block that joined the selected branch as included: they
@@ -576,6 +632,9 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
             let now_sec = SpeculativeTrxHost::pool_now_sec(self);
             if let Some(min_dropped_block_num) = switch.dropped.iter().map(|e| e.block_num).min() {
                 self.trx_retry.on_rollback_to(min_dropped_block_num, now);
+                if let Some(tracker) = &self.trx_finality_status {
+                    tracker.on_rollback_to(min_dropped_block_num);
+                }
             }
             for entry in &switch.dropped {
                 self.mempool
@@ -585,6 +644,20 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         let joined_blocks = self.follower.take_joined_blocks();
         for joined in joined_blocks {
             self.settle_included(&joined);
+            if let Some(tracker) = &self.trx_finality_status {
+                let block_ts_us = self.timing.slot_to_timestamp_us(joined.slot).unwrap_or(0);
+                for meta in &joined.finality_trx_metas {
+                    tracker.on_applied_transaction(
+                        meta.trx_id,
+                        meta.expiry_us,
+                        Some((joined.block_id, block_ts_us)),
+                        meta.executed,
+                        meta.scheduled,
+                        meta.is_onblock,
+                    );
+                }
+                tracker.on_accepted_block(joined.block_id, block_ts_us);
+            }
             if !self.trx_retry.is_empty() {
                 let timing = self.timing;
                 let abi_max_ms = Some(self.abi_serializer_max_time_ms);
@@ -609,6 +682,14 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
                     }
                 }
             }
+        }
+        if let Some(tracker) = &self.trx_finality_status {
+            let (_, lib_id) = self.follower.lib();
+            let lib_ts_us = self
+                .timing
+                .slot_to_timestamp_us(self.follower.lib_slot())
+                .unwrap_or(0);
+            tracker.on_irreversible_block(lib_id, lib_ts_us);
         }
         if !self.trx_retry.is_empty() {
             let (lib_num, _) = self.follower.lib();
@@ -863,26 +944,36 @@ impl<B: FinalizedBackend> LegacyWriter<B> {
         self.rebuild_pass_budget_override
     }
 
-    /// Hands over to the Savanna writer. The transaction pool and the subjective billing
-    /// ledger go with the state: a transaction accepted before the switch stays a known
-    /// duplicate after it, and its accounts keep what they were billed.
-    #[allow(clippy::type_complexity)]
+    /// Hands over to the Savanna writer. The transaction pool, subjective billing ledger, and
+    /// any transition write sets (above the last legacy checkpoint up to the critical block) go
+    /// with the state: a transaction accepted before the switch stays a known duplicate after it,
+    /// its accounts keep what they were billed, and the account query index / commitment hook
+    /// continues across the transition with zero gap or duplicate.
     pub(super) fn handoff(
         self,
         tier: ExecutionTier,
-    ) -> Result<(
-        SavannaChainController<B>,
-        ForkDbStore,
-        PreparedShip,
-        (PendingTrxPool, antelope_chain::SubjectiveBillingEngine),
-    )> {
-        let (controller, forks) = self.follower.into_savanna(tier)?;
-        Ok((
+        extract_transition_write_sets: bool,
+        permission_only_write_sets: bool,
+    ) -> Result<LegacyWriterHandoff<B>> {
+        let LegacyFollowerHandoff {
             controller,
             forks,
-            self.prepared_ship,
-            (self.mempool, self.trx_policy.into_subjective_billing()),
-        ))
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        } = self.follower.into_savanna(
+            tier,
+            extract_transition_write_sets,
+            permission_only_write_sets,
+        )?;
+        Ok(LegacyWriterHandoff {
+            controller,
+            forks,
+            prepared_ship: self.prepared_ship,
+            mempool: self.mempool,
+            subjective_billing: self.trx_policy.into_subjective_billing(),
+            transition_write_sets,
+            account_query_hook_dropped_at,
+        })
     }
 
     fn verify_hybrid_cutoffs(&mut self) -> Result<()> {
@@ -1159,6 +1250,12 @@ impl<B: FinalizedBackend> SpeculativeTrxHost for LegacyWriter<B> {
 
     fn trx_retry_mut(&mut self) -> Option<&mut crate::trx_retry::TrxRetryDb> {
         Some(&mut self.trx_retry)
+    }
+
+    fn trx_finality_status(
+        &self,
+    ) -> Option<&Arc<crate::trx_finality_status::TrxFinalityStatusTracker>> {
+        self.trx_finality_status.as_ref()
     }
 }
 
